@@ -1,0 +1,10 @@
+{
+  "name": "Haul",
+  "id": "com.example.haul",
+  "version": "1.0.0",
+  "build": 1,
+  "appearance": "light",
+  "capabilities": {
+    "process": { "execute": ["/work/haul/bin/haul"], "env": ["HAUL_CONFIG"] }
+  }
+}
