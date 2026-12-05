@@ -15,24 +15,25 @@ import (
 
 var jobsCmd = &cobra.Command{
 	Use:   "jobs",
-	Short: "Manage backup jobs (list, get, add, set, del, pause, resume)",
+	Short: "Manage backup jobs (list, get, add, set, del, pause, resume, skip-next)",
 }
 
 // jobView is the machine-readable job row.
 type jobView struct {
-	Name           string         `json:"name"`
-	Engine         string         `json:"engine"`
-	Source         config.Source  `json:"source"`
-	Dest           config.Dest    `json:"dest"`
-	Cron           string         `json:"cron"`
-	Paused         bool           `json:"paused"`
-	Excludes       []string       `json:"excludes,omitempty"`
-	Keep           config.Keep    `json:"keep,omitempty"`
-	RsyncOpts      []string       `json:"rsync_opts,omitempty"`
-	ZipPasswordRef string         `json:"zip_password_ref,omitempty"`
-	LastStatus     string         `json:"last_status"`
-	LastTS         string         `json:"last_ts"`
-	NextInMin      int            `json:"next_in_min"` // -1 when paused or unparseable
+	Name           string        `json:"name"`
+	Engine         string        `json:"engine"`
+	Source         config.Source `json:"source"`
+	Dest           config.Dest   `json:"dest"`
+	Cron           string        `json:"cron"`
+	Paused         bool          `json:"paused"`
+	Excludes       []string      `json:"excludes,omitempty"`
+	Keep           config.Keep   `json:"keep,omitempty"`
+	RsyncOpts      []string      `json:"rsync_opts,omitempty"`
+	ZipPasswordRef string        `json:"zip_password_ref,omitempty"`
+	LastStatus     string        `json:"last_status"`
+	LastTS         string        `json:"last_ts"`
+	NextInMin      int           `json:"next_in_min"` // -1 when paused or unparseable
+	SkipNext       bool          `json:"skip_next"`   // one-shot marker armed in state/skip-next.json
 }
 
 func viewOf(j config.Job, last *statusCache) jobView {
@@ -50,6 +51,7 @@ func viewOf(j config.Job, last *statusCache) jobView {
 		NextInMin:      -1,
 	}
 	if last != nil {
+		_, v.SkipNext = last.skip[j.Name]
 		if e, ok := last.m[j.Name]; ok {
 			v.LastStatus = e.Status
 			v.LastTS = e.TS
@@ -66,7 +68,8 @@ func viewOf(j config.Job, last *statusCache) jobView {
 }
 
 type statusCache struct {
-	m map[string]state.Entry
+	m    map[string]state.Entry
+	skip map[string]string
 }
 
 var jobsListCmd = &cobra.Command{
@@ -88,6 +91,9 @@ var jobsListCmd = &cobra.Command{
 			if r.NextInMin >= 0 {
 				next = fmt.Sprintf("in %dm", r.NextInMin)
 			}
+			if r.SkipNext {
+				next += " (skip next)"
+			}
 			fmt.Printf("%-12s %-6s %-10s %-14s %s\n", r.Name, r.Engine, r.Cron, r.LastStatus, next)
 		}
 	},
@@ -97,9 +103,14 @@ func loadStatus(lc loadCfg) *statusCache {
 	s := lc.state()
 	lasts, err := s.LastByJob()
 	if err != nil {
-		return &statusCache{m: map[string]state.Entry{}}
+		lasts = map[string]state.Entry{}
 	}
-	return &statusCache{m: lasts}
+	skip, err := s.LoadSkipNext()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "jobs: load skip-next markers: %v\n", err)
+		skip = map[string]string{}
+	}
+	return &statusCache{m: lasts, skip: skip}
 }
 
 var jobsGetCmd = &cobra.Command{
@@ -119,6 +130,9 @@ var jobsGetCmd = &cobra.Command{
 		}
 		fmt.Printf("name: %s\nengine: %s\nsource: %s\ndest: %s\ncron: %s\npaused: %v\n",
 			j.Name, j.Engine, j.Source, destStr(j.Dest), j.Cron, j.Paused)
+		if cache.skip[j.Name] != "" {
+			fmt.Println("skip_next: true")
+		}
 		if len(j.Excludes) > 0 {
 			fmt.Println("excludes:", strings.Join(j.Excludes, ", "))
 		}
@@ -264,14 +278,57 @@ var jobsPauseCmd = &cobra.Command{
 	Use:   "pause <name>",
 	Short: "Pause a job",
 	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) { setPaused(cmd, args[0], true) },
+	Run:   func(cmd *cobra.Command, args []string) { setPaused(cmd, args[0], true) },
 }
 
 var jobsResumeCmd = &cobra.Command{
 	Use:   "resume <name>",
 	Short: "Resume a paused job",
 	Args:  cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) { setPaused(cmd, args[0], false) },
+	Run:   func(cmd *cobra.Command, args []string) { setPaused(cmd, args[0], false) },
+}
+
+// skipNextView is the JSON contract for skip-next set/clear.
+type skipNextView struct {
+	Job      string `json:"job"`
+	SkipNext bool   `json:"skip_next"`
+	SetAt    string `json:"set_at"`
+}
+
+var jobsSkipNextCmd = &cobra.Command{
+	Use:   "skip-next <name>",
+	Short: "Skip the next scheduled run of a job once (--clear to cancel)",
+	Args:  cobra.ExactArgs(1),
+	Run: func(cmd *cobra.Command, args []string) {
+		name := args[0]
+		lc := mustLoadConfig()
+		if lc.cfg.JobByName(name) == nil {
+			Failf(ExitUsage, "no job named %q", name)
+		}
+		clear, _ := cmd.Flags().GetBool("clear")
+		s := lc.state()
+		if clear {
+			if err := s.ClearSkipNext(name); err != nil {
+				Failf(ExitRuntime, "clear skip-next for %q: %v", name, err)
+			}
+		} else if err := s.SetSkipNext(name); err != nil {
+			Failf(ExitRuntime, "set skip-next for %q: %v", name, err)
+		}
+		markers, err := s.LoadSkipNext()
+		if err != nil {
+			Failf(ExitRuntime, "read skip-next markers: %v", err)
+		}
+		setAt, armed := markers[name]
+		if jsonFlag(cmd) {
+			JSONOut(skipNextView{Job: name, SkipNext: armed, SetAt: setAt})
+			return
+		}
+		if armed {
+			fmt.Printf("%s: skipping next scheduled run (set at %s)\n", name, setAt)
+		} else {
+			fmt.Printf("%s: next scheduled run no longer skipped\n", name)
+		}
+	},
 }
 
 func saveConfig(lc loadCfg) {
@@ -285,8 +342,9 @@ func init() {
 	jobsAddCmd.Flags().Bool("force", false, "overwrite an existing job of the same name")
 	jobsSetCmd.Flags().String("toml", "", "job TOML: inline string or @file")
 	jobsSetCmd.Flags().Bool("force", false, "create if missing")
-	for _, c := range []*cobra.Command{jobsListCmd, jobsGetCmd, jobsPauseCmd, jobsResumeCmd} {
+	jobsSkipNextCmd.Flags().Bool("clear", false, "cancel an armed skip marker")
+	for _, c := range []*cobra.Command{jobsListCmd, jobsGetCmd, jobsPauseCmd, jobsResumeCmd, jobsSkipNextCmd} {
 		c.Flags().Bool("json", false, "machine output")
 	}
-	jobsCmd.AddCommand(jobsListCmd, jobsGetCmd, jobsAddCmd, jobsSetCmd, jobsDelCmd, jobsPauseCmd, jobsResumeCmd)
+	jobsCmd.AddCommand(jobsListCmd, jobsGetCmd, jobsAddCmd, jobsSetCmd, jobsDelCmd, jobsPauseCmd, jobsResumeCmd, jobsSkipNextCmd)
 }

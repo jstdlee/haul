@@ -63,7 +63,8 @@ type tickResult struct {
 // heartbeat file. fired accumulates fired job/minute keys across the
 // daemon's lifetime; startedAt is the daemon start timestamp.
 func tick(lc loadCfg, fired daemon.Fired, startedAt string) []tickResult {
-	sd := lc.state().Dir
+	s := lc.state()
+	sd := s.Dir
 
 	cfg, err := configReload(lc)
 	if err != nil {
@@ -83,7 +84,30 @@ func tick(lc loadCfg, fired daemon.Fired, startedAt string) []tickResult {
 	}
 	writeHB()
 
-	due := daemon.Due(cfg, lastRuns(sd), fired, time.Now())
+	// Skip markers are state (never config). Load them before Due so this
+	// tick sees markers armed by the GUI while the daemon was idle.
+	markers, err := s.LoadSkipNext()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "daemon: load skip-next markers: %v\n", err)
+	}
+	skip := make(map[string]bool, len(markers))
+	for name := range markers {
+		skip[name] = true
+	}
+
+	now := time.Now()
+	due, skipped := daemon.FilterSkipped(
+		daemon.Due(cfg, lastRuns(sd), fired, now), skip, fired, daemon.MinuteKey, now,
+	)
+	if len(skipped) > 0 {
+		consumed := s.ConsumeSkipNext(skipped)
+		for _, name := range consumed {
+			fmt.Fprintf(os.Stderr, "daemon: skipped next scheduled run for %s\n", name)
+		}
+		if len(consumed) != len(skipped) {
+			fmt.Fprintf(os.Stderr, "daemon: could not consume %d skip-next marker(s)\n", len(skipped)-len(consumed))
+		}
+	}
 	if len(due) == 0 {
 		return nil
 	}
@@ -92,7 +116,7 @@ func tick(lc loadCfg, fired daemon.Fired, startedAt string) []tickResult {
 	done := make(chan tickResult, len(due))
 	for _, j := range due {
 		j := j
-		fired[daemon.MinuteKey(j.Name, time.Now())] = true
+		fired[daemon.MinuteKey(j.Name, now)] = true
 		go func() {
 			limiter <- struct{}{}
 			defer func() { <-limiter }()

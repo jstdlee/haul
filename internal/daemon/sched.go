@@ -15,6 +15,23 @@ import (
 // daemon lifetime. Keys are MinuteKey(job, now).
 type Fired map[string]bool
 
+// FilterSkipped removes armed jobs from due, marks their minute key as fired
+// (so later ticks in the same minute do not run them), and returns their
+// names for marker consumption. Markers for jobs not in due are untouched.
+func FilterSkipped(due []config.Job, skip map[string]bool, fired Fired, minuteKey func(string, time.Time) string, now time.Time) (kept []config.Job, skipped []string) {
+	for _, j := range due {
+		if !skip[j.Name] {
+			kept = append(kept, j)
+			continue
+		}
+		if fired != nil {
+			fired[minuteKey(j.Name, now)] = true
+		}
+		skipped = append(skipped, j.Name)
+	}
+	return kept, skipped
+}
+
 // MinuteKey is the dedup key for one job/minute.
 func MinuteKey(job string, t time.Time) string {
 	return job + "@" + t.UTC().Truncate(time.Minute).Format("2006-01-02T15:04Z")

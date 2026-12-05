@@ -62,6 +62,7 @@ interface Job {
   chip: string;
   cron: string;
   paused: boolean;
+  skipNext: boolean; // armed one-shot marker from state/skip-next.json (via CLI)
   health: "ok" | "failed" | "unknown";
   lastTs: string;
   nextInMin: number | null;
@@ -105,6 +106,7 @@ interface CliJob {
   dest?: { kind?: string; remote?: string; path?: string };
   cron?: string;
   paused?: boolean;
+  skip_next?: boolean;
   includes?: string[];
   excludes?: string[];
   keep?: { daily?: number; weekly?: number; monthly?: number };
@@ -234,6 +236,7 @@ const mapJob = (r: CliJob, plan?: CliPlan): Job => {
     chip: r.cron ?? "",
     cron: r.cron ?? "",
     paused: !!r.paused,
+    skipNext: !!r.skip_next,
     health: r.last_status === "ok" ? "ok" : r.last_status === "failed" ? "failed" : "unknown",
     lastTs: r.last_ts ?? "",
     nextInMin,
@@ -593,6 +596,22 @@ const togglePause = async (id: string) => {
   }
   await refreshAll();
   toast(j.paused ? `${j.name} paused` : `${j.name} resumed`);
+};
+
+// One-shot skip marker: the Go core owns state/skip-next.json; the GUI
+// only asks the CLI to arm/cancel it and then re-reads job views.
+const toggleSkipNext = async (id: string) => {
+  const j = jobs().find((x) => x.id === id);
+  if (!j) return;
+  const args = ["jobs", "skip-next", j.name];
+  if (j.skipNext) args.push("--clear");
+  const res = await haulRun(args);
+  if (res.code !== 0) {
+    toast(firstLine(res.stderr) || `${j.name}: skip-next command failed`);
+    return;
+  }
+  await refreshAll();
+  toast(j.skipNext ? `Canceled skip for ${j.name}` : `Skipping next run of ${j.name}`);
 };
 
 const cloneJob = async (id: string) => {
@@ -982,9 +1001,31 @@ function Dashboard() {
                 <Text class="shrink-0 text-[11px] text-muted-foreground font-mono tabular-nums">{`in ${rel(j().nextInMin ?? 0)}`}</Text>
                 <Text class="text-sm font-medium text-foreground">{j().name}</Text>
                 <EngineBadge engine={j().engine} />
+                <If when={j().skipNext}>
+                  <Text class="text-[10px] uppercase tracking-wide text-muted-foreground font-mono">skipping next</Text>
+                </If>
                 <Text class="min-w-0 flex-1 text-right text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
                   {destLabel(j(), remotes())}
                 </Text>
+                <View class="ml-auto flex-row shrink-0 items-center gap-1.5">
+                  <Button
+                    onPress={() => startRun(j().id)}
+                    disabled={statusOf(j()) === "running"}
+                    accessibilityLabel={`Run now ${j().name}`}
+                    class="h-7 rounded-md border border-border px-2 active:bg-muted disabled:opacity-40"
+                  >
+                    <Text class="text-[11px] text-foreground">Run now</Text>
+                  </Button>
+                  <Button
+                    onPress={() => toggleSkipNext(j().id)}
+                    accessibilityLabel={j().skipNext ? `Cancel skip for ${j().name}` : `Skip next run of ${j().name}`}
+                    class="h-7 rounded-md border border-border px-2 active:bg-muted"
+                  >
+                    <Text class={`text-[11px] ${j().skipNext ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`}>
+                      {j().skipNext ? "Cancel skip" : "Skip next"}
+                    </Text>
+                  </Button>
+                </View>
               </View>
             )}
           </Each>
@@ -1200,6 +1241,7 @@ function Editor() {
       chip: scheduleChip(),
       cron: cronValue,
       paused: initial?.paused ?? false,
+      skipNext: initial?.skipNext ?? false,
       health: initial?.health ?? "unknown",
       lastTs: initial?.lastTs ?? "",
       nextInMin: initial?.nextInMin ?? null,
