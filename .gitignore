@@ -1,10 +1,7 @@
-haul
-haul.exe
+/haul-linux-arm64
 state/
 *.lock
 *.enc
-vault.enc
 out/
 zip-out/
 restic-repo/
-app/.nsh/
