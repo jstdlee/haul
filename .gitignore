@@ -5,3 +5,4 @@ state/
 out/
 zip-out/
 restic-repo/
+/haul-v0.1.0-linux-arm64.tar.gz
