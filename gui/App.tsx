@@ -1699,7 +1699,9 @@ function Remotes() {
           </If>
         </View>
       </Scroll>
-      <RemoteDialog />
+      <If when={addRemoteOpen()}>
+        <RemoteDialog />
+      </If>
     </View>
   );
 }

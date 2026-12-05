@@ -9,8 +9,11 @@ import (
 )
 
 var pullSecrets SecretFunc = func(name string) (string, error) {
-	if name == "remote-nas" {
+	switch name {
+	case "remote-nas":
 		return "S3cr3t-PW", nil
+	case "zp":
+		return "zp1", nil
 	}
 	return "", fmt.Errorf("secret %q not found", name)
 }
@@ -135,7 +138,8 @@ func TestBuildRemoteSourceEngineGuards(t *testing.T) {
 		}
 	}
 	{
-		// zip requires zip_password_ref for a remote source (M3b: ssh zip then upload)
+		// zip + remote source is allowed (M3b): tar-stream pack over ssh
+		// + transfer, password OPTIONAL. Two argv lines, no secrets in argv.
 		job := config.Job{
 			Name:   "x",
 			Engine: "zip",
@@ -143,9 +147,75 @@ func TestBuildRemoteSourceEngineGuards(t *testing.T) {
 			Dest:   config.Dest{Kind: "local", Path: "/out"},
 			Cron:   "* * * * *",
 		}
-		_, err := Build(job, nil, src, "", pullSecrets)
-		if err == nil || !strings.Contains(err.Error(), "zip_password_ref") {
-			t.Errorf("zip remote source without password ref: wrong error: %v", err)
+		plan, err := Build(job, nil, src, "", pullSecrets)
+		if err != nil {
+			t.Fatalf("zip remote source without password ref should build: %v", err)
+		}
+		if len(plan.Argv) != 2 {
+			t.Fatalf("zip remote argv steps = %d, want 2: %v", len(plan.Argv), plan.Argv)
+		}
+		pack := strings.Join(plan.Argv[0], " ")
+		if !strings.Contains(pack, "tar -czf -") || !strings.Contains(pack, "u@h") {
+			t.Errorf("pack argv should stream tar over ssh: %v", plan.Argv[0])
+		}
+		if plan.Argv[1][0] != "rsync" {
+			t.Errorf("transfer step = %v, want rsync", plan.Argv[1])
+		}
+	}
+	{
+		// zip remote source + remote DEST is allowed (M3b: pack remote → upload remote)
+		dst := &config.Remote{Name: "bak", Host: "bak.lan", Port: 22, User: "u", Key: "~/.ssh/k"}
+		job := config.Job{
+			Name:           "x",
+			Engine:         "zip",
+			Source:         sshSrc,
+			Dest:           config.Dest{Kind: "ssh", Remote: "bak", Path: "/d"},
+			Cron:           "* * * * *",
+			ZipPasswordRef: "vault:zp",
+		}
+		plan, err := Build(job, dst, src, "", pullSecrets)
+		if err != nil {
+			t.Fatalf("zip remote source + remote dest should build: %v", err)
+		}
+		if len(plan.Argv) != 2 || plan.Argv[1][0] != "rsync" {
+			t.Fatalf("argv shape = %v", plan.Argv)
+		}
+		joined := strings.Join(plan.Argv[1], " ")
+		if !strings.Contains(joined, "u@bak.lan:/d") {
+			t.Errorf("transfer should push to dest remote: %v", plan.Argv[1])
+		}
+		for _, line := range plan.Argv {
+			for _, a := range line {
+				if strings.Contains(a, "zp1") {
+					t.Errorf("zip password leaked into argv: %v", line)
+				}
+			}
+		}
+	}
+	{
+		// zip remote source with password-auth source: SSHPASS material
+		// lands in the per-step override (step 0), never in argv.
+		srcPw := &config.Remote{Name: "nas", Host: "h", Port: 22, User: "u", Password: "vault:remote-nas"}
+		job := config.Job{
+			Name:   "x",
+			Engine: "zip",
+			Source: sshSrc,
+			Dest:   config.Dest{Kind: "local", Path: "/out"},
+			Cron:   "* * * * *",
+		}
+		plan, err := Build(job, nil, srcPw, "", pullSecrets)
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		if plan.sshPassStep[0] != "S3cr3t-PW" {
+			t.Errorf("sshPassStep[0] = %q, want source password", plan.sshPassStep[0])
+		}
+		joined := strings.Join(plan.Argv[0], " ")
+		if !strings.Contains(joined, "sshpass -e") {
+			t.Errorf("password-auth pack argv should use sshpass -e: %v", plan.Argv[0])
+		}
+		if strings.Contains(joined, "S3cr3t-PW") {
+			t.Errorf("ssh password leaked into argv: %v", plan.Argv[0])
 		}
 	}
 	// both remote → error

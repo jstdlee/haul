@@ -50,3 +50,34 @@ jobs:
           files: |
             haul-*.tar.gz
             checksums.txt
+
+  gui-package:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install nsh
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: package native GUI (GTK)
+        run: |
+          NSH="$HOME/.nsh/bin/nsh"
+          "$NSH" package --target linux -o pkg gui
+          cp pkg/Haul.tar.gz "haul-gui-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz"
+          sha256sum "haul-gui-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" >> gui-checksums.txt
+
+      - name: release GUI assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            haul-gui-*.tar.gz
+            gui-checksums.txt

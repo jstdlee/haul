@@ -1,137 +1,165 @@
 package exec
 
 import (
-	"bufio"
-	"bytes"
+	"archive/tar"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+
+	aeszip "github.com/alexmullins/zip"
 
 	"haul/internal/config"
 )
 
-// Remote zip pack (M3b, D-specified mechanism: "ssh zip then upload"):
-// the archive is built ON the source host over ssh, pulled to the local
-// temp dir, and the plan's next step uploads it to the destination.
-// Encryption happens with whatever the remote offers:
-//   - 7z  → zip format, AES-256 (cipher recorded as "aes256")
-//   - zip → Info-ZIP legacy password (cipher recorded as "zipcrypto")
-// The pack password rides inside the script handed to `bash -s` over
-// stdin — never on argv, so it never shows in remote `ps` output.
-const zipRemoteScriptTmpl = `set -e
-PW='%[1]s'
-SRC='%[2]s'
-TMP=$(mktemp -d /tmp/haul-zip.XXXXXX)
-# NOTE: no trap-EXIT cleanup here — the archive must survive this ssh
-# session so the pull step can fetch it. haul removes it after the pull
-# (see the cleanup command below).
-cd "$SRC"
-C=zipcrypto
-if command -v 7z >/dev/null 2>&1; then
-  7z a -tzip -mem=AES256 -p"$PW" -bd -bso0 "$TMP/out.zip" . >/dev/null && C=aes256
-elif command -v zip >/dev/null 2>&1; then
-  zip -r -q -P "$PW" "$TMP/out.zip" . >/dev/null && C=zipcrypto
-else
-  echo "ERR: no zip tool (7z or zip) on remote" >&2
-  exit 3
-fi
-echo "CIPHER=$C"
-echo "ARC=$TMP/out.zip"
-`
+// Remote-source zip pack (M3b, D-specified mechanism: "like ssh zip then
+// upload to remote"): the archive contents are streamed FROM the source
+// host with `ssh … "tar -czf - -C <parent> <base>"` into a local temp
+// file — the remote needs no zip tooling, only tar. The tar.gz is then
+// converted locally into the job's .zip with haul's own Go zip writer
+// (AES-256 when zip_password_ref is set, same writer as the local-source
+// flow), and the ordinary transfer step moves it to the destination
+// (local copy or ssh upload).
+//
+// The ssh login password (password auth) rides in the SSHPASS env var
+// set by Plan.Run — never on argv.
 
-// shQuote makes a value safe inside single-quoted shell text.
-func shQuote(v string) string { return strings.ReplaceAll(v, "'", `'\''`) }
+// shQuote wraps a value in single quotes, escaping embedded single
+// quotes, so it is safe as one word of the remote shell command.
+func shQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
+}
 
-// remoteZipPack runs phase 1+2 of the remote-source zip flow: pack on the
-// remote (7z AES-256, else Info-ZIP zip), pull the archive to
-// archiveLocal. Returns the cipher used ("aes256"|"zipcrypto").
-// ssh wrapper/password material comes from the plan (already resolved).
-func remoteZipPack(p *Plan, srcRemote *config.Remote, srcPath, archiveLocal string, secrets SecretFunc, logw io.Writer) (string, error) {
-	pw, err := remotePassword(srcRemote, secrets)
-	needPass := err == nil && pw != ""
-	if srcRemote.EffectiveAuth() == "password" && !needPass {
-		return "", fmt.Errorf("remote %q password: %w", srcRemote.Name, err)
+// splitRemotePath splits a POSIX path into (parent, base) for
+// `tar -C <parent> <base>`.
+func splitRemotePath(p string) (parent, base string, err error) {
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "", "", fmt.Errorf("remote source path %q has no base component", p)
 	}
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[:i], p[i+1:], nil
+	}
+	return ".", p, nil
+}
 
-	auth := func(argv []string) []string {
-		if needPass {
-			return append([]string{"sshpass", "-e"}, argv...)
+// tarPackArgv builds the pack-step argv: stream
+// `tar -czf - -C <parent> <base>` from the remote over ssh. Password
+// auth prepends sshpass -e (the password arrives via the SSHPASS env
+// var at run time — never argv).
+func tarPackArgv(r *config.Remote, srcPath string) ([]string, error) {
+	parent, base, err := splitRemotePath(srcPath)
+	if err != nil {
+		return nil, err
+	}
+	argv := []string{"ssh", "-p", strconv.Itoa(r.Port),
+		"-o", "StrictHostKeyChecking=accept-new"}
+	if r.Key != "" && r.EffectiveAuth() == "key" {
+		argv = append(argv, "-i", config.ExpandTilde(r.Key))
+	}
+	if r.EffectiveAuth() == "password" {
+		argv = append([]string{"sshpass", "-e"}, argv...)
+	}
+	remoteCmd := fmt.Sprintf("tar -czf - -C %s %s", shQuote(parent), shQuote(base))
+	return append(argv, r.User+"@"+r.Host, remoteCmd), nil
+}
+
+// tarGzToZip converts the gzipped tar at tarGzPath into a zip archive at
+// zipPath, AES-256-encrypting entries when password != "" (WinZip AE-2,
+// github.com/alexmullins/zip — identical to the local-source pack).
+// Regular files only: directories are implicit in zip and symlinks or
+// other special entries are skipped (data over metadata). Returns the
+// zip size in bytes.
+func tarGzToZip(tarGzPath, zipPath, password string) (int64, error) {
+	in, err := os.Open(tarGzPath)
+	if err != nil {
+		return 0, fmt.Errorf("open tar.gz: %w", err)
+	}
+	defer in.Close()
+	gz, err := gzip.NewReader(in)
+	if err != nil {
+		return 0, fmt.Errorf("gzip: %w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+
+	if err := os.MkdirAll(filepath.Dir(zipPath), 0o700); err != nil {
+		return 0, fmt.Errorf("zip archive dir: %w", err)
+	}
+	out, err := os.Create(zipPath)
+	if err != nil {
+		return 0, fmt.Errorf("create zip: %w", err)
+	}
+	defer out.Close()
+
+	w := aeszip.NewWriter(out)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
 		}
-		return argv
-	}
-	host := srcRemote.User + "@" + srcRemote.Host
-	port := fmt.Sprintf("%d", srcRemote.Port)
-	base := []string{"ssh", "-p", port, "-o", "StrictHostKeyChecking=accept-new"}
-	if srcRemote.Key != "" && srcRemote.EffectiveAuth() == "key" {
-		base = append(base, "-i", config.ExpandTilde(srcRemote.Key))
-	}
-	env := append(os.Environ(), "SSHPASS="+pw)
-
-	// --- phase 1: remote pack via `bash -s`, script on stdin ----------
-	// NOTE: the PACK password is p.zipPassword (job zip_password_ref),
-	// NOT the ssh login password — two different secrets on purpose.
-	if p.zipPassword == "" {
-		return "", fmt.Errorf("remote pack: no zip password resolved")
-	}
-	script := fmt.Sprintf(zipRemoteScriptTmpl, shQuote(p.zipPassword), shQuote(srcPath))
-	packArgv := append(auth(base), host, "bash", "-s")
-	c1 := exec.Command(packArgv[0], packArgv[1:]...)
-	c1.Env = env
-	c1.Stdin = strings.NewReader(script)
-	var outBuf bytes.Buffer
-	c1.Stdout = &outBuf
-	c1.Stderr = logw
-	if err := c1.Run(); err != nil {
-		return "", fmt.Errorf("remote pack: %w (see log)", err)
-	}
-	cipher, arc := "", ""
-	sc := bufio.NewScanner(&outBuf)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "CIPHER=") {
-			cipher = strings.TrimPrefix(line, "CIPHER=")
+		if err != nil {
+			return 0, fmt.Errorf("tar read: %w", err)
 		}
-		if strings.HasPrefix(line, "ARC=") {
-			arc = strings.TrimPrefix(line, "ARC=")
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
+		name := strings.TrimPrefix(h.Name, "./")
+		hdr := &aeszip.FileHeader{Name: name, Method: aeszip.Deflate}
+		if !h.ModTime.IsZero() {
+			hdr.SetModTime(h.ModTime)
+		}
+		if password != "" {
+			hdr.SetPassword(password)
+		}
+		fw, err := w.CreateHeader(hdr)
+		if err != nil {
+			return 0, fmt.Errorf("zip create %s: %w", name, err)
+		}
+		if _, err := io.Copy(fw, tr); err != nil {
+			return 0, fmt.Errorf("zip write %s: %w", name, err)
 		}
 	}
-	if arc == "" || (cipher != "aes256" && cipher != "zipcrypto") {
-		return "", fmt.Errorf("remote pack: could not parse remote output (cipher=%q arc=%q)", cipher, arc)
+	if err := w.Close(); err != nil {
+		return 0, fmt.Errorf("zip close: %w", err)
 	}
+	if err := out.Sync(); err != nil {
+		return 0, err
+	}
+	size, err := out.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, err
+	}
+	return size, nil
+}
 
-	// --- phase 2: pull the archive (rsync over the same auth) ---------
-	w := "ssh -p " + port + " -o StrictHostKeyChecking=accept-new"
-	if srcRemote.Key != "" && srcRemote.EffectiveAuth() == "key" {
-		w += " -i " + config.ExpandTilde(srcRemote.Key)
+// runTarPack executes the pack-step argv, streaming the remote tar.gz
+// into tarPath. The ssh password (if any) rides in SSHPASS via env.
+// stderr goes to logw; a failed run leaves the partial tar.gz on disk
+// for post-mortem (the caller keeps the temp dir).
+func runTarPack(argv []string, sshPass string, tarPath string, logw io.Writer) error {
+	if err := os.MkdirAll(filepath.Dir(tarPath), 0o700); err != nil {
+		return err
 	}
-	if needPass {
-		w = "sshpass -e " + w
+	tf, err := os.Create(tarPath)
+	if err != nil {
+		return fmt.Errorf("create temp archive: %w", err)
 	}
-	pullArgv := []string{"rsync", "-a", "--compress", "-e", w, host + ":" + arc, archiveLocal}
-	c2 := exec.Command(pullArgv[0], pullArgv[1:]...)
-	c2.Env = env
-	c2.Stdout = logw
-	c2.Stderr = logw
-	if err := c2.Run(); err != nil {
-		// best-effort cleanup so a failed run doesn't leak the temp
-		tmpDir := arc[:strings.LastIndex(arc, "/")]
-		cl := append(auth(base), host, "rm", "-rf", tmpDir)
-		cc := exec.Command(cl[0], cl[1:]...)
-		cc.Env = env
-		_ = cc.Run()
-		return "", fmt.Errorf("pull archive: %w (see log)", err)
+	c := exec.Command(argv[0], argv[1:]...)
+	c.Env = os.Environ()
+	if sshPass != "" {
+		c.Env = append(c.Env, "SSHPASS="+sshPass)
 	}
-	// cleanup: remove the remote temp dir now that the archive is local
-	tmpDir := arc[:strings.LastIndex(arc, "/")]
-	cl := append(auth(base), host, "rm", "-rf", tmpDir)
-	cc := exec.Command(cl[0], cl[1:]...)
-	cc.Env = env
-	cc.Stdout = logw
-	cc.Stderr = logw
-	if err := cc.Run(); err != nil {
-		fmt.Fprintf(logw, "zip-remote-pack: warning: remote cleanup failed: %v\n", err)
+	c.Stdout = tf
+	c.Stderr = logw
+	runErr := c.Run()
+	tf.Close()
+	if runErr != nil {
+		return fmt.Errorf("remote tar pack: %w (partial archive at %s)", runErr, tarPath)
 	}
-	return cipher, nil
+	return nil
 }

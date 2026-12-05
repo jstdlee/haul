@@ -193,7 +193,7 @@ func (c *Config) Validate() Result {
 			fail(errP(base, "engine", fmt.Sprintf("unknown engine %q (want one of %s)", j.Engine, strings.Join(Engines, "|"))))
 		}
 
-		// source: local path (kind ""/local) or ssh remote (pull, rsync only)
+		// source: local path (kind ""/local) or ssh remote (pull; rsync + zip)
 		switch j.Source.Kind {
 		case "", "local":
 		case "ssh":
@@ -247,16 +247,12 @@ func (c *Config) Validate() Result {
 				fail(errP(base, "source", "rsync cannot have both a remote source and a remote dest (pull or push, not both)"))
 			}
 		case "zip":
-			if j.Source.IsRemote() {
-				// M3b: remote source packs the archive on the remote host
-				// (ssh zip, D-specified mechanism) then uploads it.
-				if j.Dest.Kind == "ssh" {
-					fail(errP(base, "source", "zip with a remote source requires a local dest (pack→pull→push twice is not supported)"))
-				}
-				if j.ZipPasswordRef == "" {
-					fail(errP(base, "zip_password_ref", "required when the source is remote (the remote pack is encrypted)"))
-				}
-			} else if j.Source.Path == "" {
+			// M3b: remote sources are supported — `tar -czf -` streams
+			// over ssh into a local temp file, converted to a zip
+			// locally (AES-256 when zip_password_ref is set), then
+			// transferred. Dest may be local OR ssh (remote source +
+			// remote dest = pack remote → upload remote, allowed).
+			if !j.Source.IsRemote() && j.Source.Path == "" {
 				fail(errP(base, "source", "empty (zip needs source)"))
 			}
 			if j.ZipPasswordRef != "" && !vaultRefRe.MatchString(j.ZipPasswordRef) {

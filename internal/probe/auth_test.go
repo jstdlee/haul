@@ -146,6 +146,23 @@ func TestProbeSFTPAuth(t *testing.T) {
 	if r.Status != "ok" {
 		t.Errorf("sftp version reply = %+v", r)
 	}
+	// the version line must survive into the result detail
+	if !strings.Contains(r.Detail, "v6") {
+		t.Errorf("detail = %q, want it to carry the protocol version", r.Detail)
+	}
+	// the probe must send a real SSH_FXP_INIT request: uint32 len=5,
+	// byte type=1, uint32 version=3 (recorded request bytes)
+	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
+		want := []byte{0x00, 0x00, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x03}
+		if string(stdin) != string(want) {
+			t.Errorf("stdin INIT packet = % x, want % x", stdin, want)
+		}
+		// a recorded SSH_FXP_VERSION reply: len=5, type=2, version=3
+		return 0, "\x00\x00\x00\x05\x02\x00\x00\x00\x03", ""
+	})
+	if r := probeSFTPAuth(RemoteSpec{Host: "h", Port: 22, User: "u", Password: "pw"}, time.Second); r.Status != "ok" {
+		t.Errorf("sftp INIT-exchange reply = %+v", r)
+	}
 	// exit 0 but no reply → untested (honest: channel opened, no version reply)
 	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
 		return 0, "", ""

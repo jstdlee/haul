@@ -59,6 +59,7 @@ type ICMPResult struct {
 // reason (host unreachable, no user/key configured, ssh probe failed).
 type SFTPResult struct {
 	Status string `json:"status"` // ok | fail | untested
+	Detail string `json:"detail,omitempty"`
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -243,6 +244,7 @@ func CheckRemote(spec RemoteSpec, timeout time.Duration) Check {
 			switch res.Status {
 			case "ok":
 				c.SFTP.Status = "ok"
+				c.SFTP.Detail = res.Detail
 			case "untested":
 				c.SFTP.Status = "untested"
 				c.SFTP.Reason = res.Reason

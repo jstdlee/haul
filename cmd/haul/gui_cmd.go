@@ -32,6 +32,24 @@ var guiCmd = &cobra.Command{
 		if d, _ := cmd.Flags().GetString("dir"); d != "" {
 			os.Setenv("HAUL_GUI_DIR", d)
 		}
+		// Prefer the native packaged app when installed; fall back to the
+		// embedded TSX sources via `nsh run` (dev host) otherwise.
+		pkg := filepath.Join(filepath.Dir(guiDir()), "gui-pkg", "Haul", "Haul")
+		if override := os.Getenv("HAUL_GUI_PKG"); override != "" {
+			pkg = override
+		}
+		if usePkg, _ := cmd.Flags().GetBool("dev"); !usePkg {
+			if _, err := os.Stat(pkg); err == nil {
+				fmt.Fprintf(os.Stderr, "starting native GUI from %s\n", pkg)
+				c := exec.Command(pkg)
+				c.Stdout, c.Stderr = os.Stdout, os.Stderr
+				c.Env = append(os.Environ(), "HAUL_GUI=1")
+				if err := c.Run(); err != nil {
+					Failf(ExitRuntime, "native GUI: %v", err)
+				}
+				return
+			}
+		}
 		dir := guiDir()
 		if err := extractGUI(dir); err != nil {
 			Failf(ExitRuntime, "extract GUI: %v", err)
@@ -86,4 +104,5 @@ func fsWalk(fsys fs.FS, root string, fn func(name string, data []byte, mode fs.F
 
 func init() {
 	guiCmd.Flags().String("dir", "", "override the GUI cache directory (or HAUL_GUI_DIR)")
+	guiCmd.Flags().Bool("dev", false, "force the dev host even if a native package is installed")
 }

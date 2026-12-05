@@ -44,9 +44,10 @@ type Plan struct {
 	sshPass     string            // ssh password auth: passed to sshpass via SSHPASS env (never argv)
 	secrets     []string          // secret values used, for output redaction
 	// zip remote source (M3b):
-	srcRemote  *config.Remote // source remote (nil for local sources)
-	zipSrcPath string         // remote source path
-	RemoteNote string         // extra dry-run annotation for non-obvious steps
+	srcRemote   *config.Remote // source remote (nil for local sources)
+	zipSrcPath  string         // remote source path
+	sshPassStep map[int]string // per-argv-index SSHPASS overrides (pack step vs transfer step)
+	RemoteNote  string         // extra dry-run annotation for non-obvious steps
 }
 
 // Build creates the plan for a job. destRemote may be nil for local
@@ -152,13 +153,17 @@ func Build(job config.Job, destRemote *config.Remote, srcRemote *config.Remote, 
 
 	case "zip":
 		if job.Source.IsRemote() {
-			// M3b (D's mechanism: "ssh zip then upload"): pack the
-			// archive on the REMOTE host (7z AES-256 or Info-ZIP zip
-			// fallback — the cipher is recorded honestly in history),
-			// pull it to the local temp dir, then upload via the normal
-			// transfer step. Two internal argv steps, both secrets
-			// redacted: pack password rides in the stdin script, ssh
-			// password rides in SSHPASS.
+			// M3b (D's mechanism: "like ssh zip then upload"): stream
+			// `tar -czf -` from the source host over ssh into a local
+			// temp file (remote needs only tar — no zip tooling),
+			// convert it locally into the job's .zip (AES-256 when
+			// zip_password_ref is set, haul's own Go writer), then the
+			// ordinary transfer step moves it to dest — local copy or
+			// ssh upload (remote source + remote dest is allowed).
+			// Two argv steps in the dry-run: tar pack + transfer.
+			if srcRemote == nil {
+				return nil, fmt.Errorf("zip remote source: unknown source remote %q", job.Source.Remote)
+			}
 			archive := filepath.Join(TmpToken, job.Name+".zip")
 			if ref := job.ZipPasswordRef; ref != "" {
 				pwd, err := secrets(strings.TrimPrefix(ref, "vault:"))
@@ -167,25 +172,39 @@ func Build(job config.Job, destRemote *config.Remote, srcRemote *config.Remote, 
 				}
 				p.zipPassword = pwd
 				p.secrets = append(p.secrets, pwd)
-			} else {
-				return nil, fmt.Errorf("zip remote source: no zip_password_ref (the remote pack must be encrypted)")
 			}
-			// resolve the ssh wrapper (may add SSHPASS material) + note
-			if _, err := sshWrapper(srcRemote, secrets, p); err != nil {
+			// ssh login password for the pack step rides in SSHPASS
+			// (env, never argv) — per-step so a password dest doesn't
+			// clobber it and vice versa.
+			if srcRemote.EffectiveAuth() == "password" {
+				pw, err := remotePassword(srcRemote, secrets)
+				if err != nil {
+					return nil, err
+				}
+				p.sshPassStep = map[int]string{0: pw}
+				p.secrets = append(p.secrets, pw)
+			}
+			pack, err := tarPackArgv(srcRemote, job.Source.Path)
+			if err != nil {
 				return nil, err
 			}
-			p.srcRemote = srcRemote
-			p.zipSrcPath = job.Source.Path
-			p.Argv = append(p.Argv, []string{HaulSelf, "zip-remote-pack", archive, srcRemote.Name, job.Source.Path})
+			p.Argv = append(p.Argv, pack)
 			transfer, err := transferArgv(archive, job, destRemote, bandwidth, secrets, p)
 			if err != nil {
 				return nil, err
 			}
 			p.Argv = append(p.Argv, transfer)
+			p.srcRemote = srcRemote
+			p.zipSrcPath = job.Source.Path
 			p.TmpDir = TmpToken
-			p.Desc = fmt.Sprintf("zip %s@%s:%s → %s (pack on remote via ssh, upload via rsync)",
+			p.Desc = fmt.Sprintf("zip %s@%s:%s → %s (tar-stream over ssh, local zip convert, transfer)",
 				srcRemote.User, srcRemote.Host, job.Source.Path, destDescribe(job.Dest, destRemote))
-			p.RemoteNote = fmt.Sprintf("step 1 runs on %s: 7z AES-256 or zip fallback, pack password <redacted> (stdin script), archive pulled via rsync; cleanup via remote trap", srcRemote.Host)
+			cipherNote := "plain"
+			if p.zipPassword != "" {
+				cipherNote = "AES-256"
+			}
+			p.RemoteNote = fmt.Sprintf("step 1 streams 'tar -czf -' over ssh from %s into a local temp file, converted to a %s zip locally; the temp path shows as %s; ssh password (if any) rides in SSHPASS env, never argv",
+				srcRemote.Host, cipherNote, TmpPlaceholder(job.Name))
 			break
 		}
 		// M2: pack is haul's own Go code — AES-256 when zip_password_ref is
@@ -340,7 +359,7 @@ func (p *Plan) RedactEnv() map[string]string {
 	for k := range p.Env {
 		m[k] = Redacted
 	}
-	if p.sshPass != "" {
+	if p.sshPass != "" || len(p.sshPassStep) > 0 {
 		m["SSHPASS"] = Redacted
 	}
 	return m
@@ -352,7 +371,7 @@ type RunResult struct {
 	Duration  time.Duration
 	Bytes     int64
 	Snapshot  string
-	ZipCipher string // zip engine: "aes256" | "zipcrypto" (remote-source pack)
+	ZipCipher string // zip engine: "aes256" | "none" (remote-source flow)
 	Err       error  // nil when Exit == 0
 }
 
@@ -363,13 +382,20 @@ func (p *Plan) Run(logw io.Writer, secrets SecretFunc) (*RunResult, error) {
 	res := &RunResult{}
 
 	var tmpDir string
+	keepTmp := false // remote-source zip: keep temp files on failure (post-mortem)
 	if p.TmpDir != "" {
 		d, err := os.MkdirTemp("", "haul-"+p.Job+"-")
 		if err != nil {
 			return nil, fmt.Errorf("create temp dir: %w", err)
 		}
 		tmpDir = d
-		defer os.RemoveAll(tmpDir)
+		defer func() {
+			if keepTmp {
+				fmt.Fprintf(logw, "zip: run failed — temp files kept for post-mortem: %s\n", tmpDir)
+				return
+			}
+			os.RemoveAll(tmpDir)
+		}()
 	}
 
 	var allOut bytes.Buffer
@@ -378,21 +404,38 @@ func (p *Plan) Run(logw io.Writer, secrets SecretFunc) (*RunResult, error) {
 		if p.TmpDir != "" {
 			argv = replaceTmp(append([]string(nil), line...), tmpDir)
 		}
-		// internal haul step: remote zip pack + pull (M3b, see zipremote.go)
-		if argv[0] == HaulSelf && len(argv) > 4 && argv[1] == "zip-remote-pack" {
-			cipher, err := remoteZipPack(p, p.srcRemote, argv[4], argv[2], secrets, logw)
-			if err != nil {
+		// remote-source zip pack step (M3b, see zipremote.go): run the
+		// `ssh … tar -czf -` argv with stdout into a local temp file,
+		// then convert it to the job's zip locally. The temp archive is
+		// removed after a successful transfer and kept on failure.
+		if p.Engine == "zip" && p.srcRemote != nil && i == 0 {
+			tarPath := filepath.Join(tmpDir, p.Job+".tar.gz")
+			zipPath := filepath.Join(tmpDir, p.Job+".zip")
+			pass := p.sshPassStep[i] // per-step override; "" when key auth
+			if err := runTarPack(argv, pass, tarPath, logw); err != nil {
+				keepTmp = true
 				res.Exit = 1
-				res.Err = fmt.Errorf("argv[%d] %v %v: %v (see log)", i, argv[0], argv[1], err)
+				res.Err = fmt.Errorf("argv[%d] %v: %v (see log)", i, argv[0], err)
 				res.Duration = time.Since(start)
 				fmt.Fprintln(logw, res.Err)
 				return res, nil
 			}
-			res.ZipCipher = cipher
-			if fi, err := os.Stat(strings.ReplaceAll(argv[2], TmpToken, tmpDir)); err == nil {
-				res.Bytes = fi.Size()
+			size, err := tarGzToZip(tarPath, zipPath, p.zipPassword)
+			if err != nil {
+				keepTmp = true
+				res.Exit = 1
+				res.Err = fmt.Errorf("argv[%d] tar→zip convert: %v (archive kept at %s)", i, err, tarPath)
+				res.Duration = time.Since(start)
+				fmt.Fprintln(logw, res.Err)
+				return res, nil
 			}
-			fmt.Fprintf(logw, "zip-remote-pack: packed on %s (%d bytes, cipher=%s)\n", argv[3], res.Bytes, cipher)
+			res.ZipCipher = "none"
+			if p.zipPassword != "" {
+				res.ZipCipher = "aes256"
+			}
+			res.Bytes = size
+			fmt.Fprintf(logw, "zip-remote-tar: streamed from %s, converted to zip (%d bytes, cipher=%s)\n",
+				p.srcRemote.Name, size, res.ZipCipher)
 			continue
 		}
 		// internal haul step: zip pack (Go AES-256 writer, see zip.go)
@@ -419,13 +462,20 @@ func (p *Plan) Run(logw io.Writer, secrets SecretFunc) (*RunResult, error) {
 				cmd.Env = append(os.Environ(), k+"="+v)
 			}
 		}
-		if p.sshPass != "" {
+		pass := p.sshPass
+		if v, ok := p.sshPassStep[i]; ok {
+			pass = v // per-step override (zip remote source: pack vs transfer)
+		}
+		if pass != "" {
 			// ssh password auth: sshpass reads the password from SSHPASS
 			// (env, never argv — so the secret never lands in `ps` output).
-			cmd.Env = append(os.Environ(), "SSHPASS="+p.sshPass)
+			cmd.Env = append(os.Environ(), "SSHPASS="+pass)
 		}
 		err := cmd.Run()
 		if err != nil {
+			if p.Engine == "zip" && p.srcRemote != nil {
+				keepTmp = true // remote-source zip: keep temp for post-mortem
+			}
 			if _, isExit := err.(*exec.ExitError); !isExit {
 				// binary missing or not executable
 				res.Exit = 127

@@ -169,7 +169,24 @@ func TestValidateRemoteSource(t *testing.T) {
 	} else if !strings.Contains(res.Errors[0].Msg, "not both") {
 		t.Errorf("wrong error: %+v", res.Errors[0])
 	}
-	// restic + zip with remote source → engine error
+	// M3b: zip with remote source validates OK — local dest AND remote
+	// dest (pack remote → upload remote), with or without a password ref.
+	for _, dest := range []Dest{
+		{Kind: "local", Path: "/out"},
+		{Kind: "ssh", Remote: "nas", Path: "/d"},
+	} {
+		cfg := basePullConfig("zip", sshSrc, dest)
+		if res := cfg.Validate(); !res.OK {
+			t.Errorf("zip remote source → %+v dest should validate: %+v", dest.Kind, res.Errors)
+		}
+	}
+	withPw := basePullConfig("zip", sshSrc, Dest{Kind: "ssh", Remote: "nas", Path: "/d"})
+	withPw.Job[0].ZipPasswordRef = "vault:zip-pw"
+	if res := withPw.Validate(); !res.OK {
+		t.Errorf("zip remote source + password ref should validate: %+v", res.Errors)
+	}
+
+	// restic with remote source → engine error
 	for _, engine := range []string{"restic"} {
 		cfg := basePullConfig(engine, sshSrc, Dest{Kind: "local", Path: "/out"})
 		res := cfg.Validate()
