@@ -1,0 +1,79 @@
+version = 1
+
+[defaults]
+  concurrency = 1
+  bandwidth = ""
+  state_dir = "/work/haul/demo/state"
+
+[[remote]]
+  name = "nas"
+  host = "192.168.8.10"
+  port = 22
+  user = "leilei"
+  key = "~/.ssh/id_ed25519"
+
+[[remote]]
+  name = "offsite"
+  host = "backup.example.net"
+  port = 2222
+  user = "haul"
+  key = ""
+
+[[job]]
+  name = "restic-ssh"
+  engine = "restic"
+  source = "/work/haul/demo/seed"
+  cron = "0 4 30 * *"
+  paused = false
+  zip_password_ref = ""
+  [job.dest]
+    kind = "ssh"
+    remote = "nas"
+    path = "/volume1/backups/restic-ssh"
+  [job.keep]
+    daily = 7
+    weekly = 4
+    monthly = 6
+
+[[job]]
+  name = "rsync-local"
+  engine = "rsync"
+  source = "/work/haul/demo/seed"
+  cron = "*/15 * * * *"
+  paused = false
+  excludes = ["*.tmp"]
+  rsync_opts = ["--delete"]
+  zip_password_ref = ""
+  [job.dest]
+    kind = "local"
+    remote = ""
+    path = "/work/haul/demo/out"
+  [job.keep]
+    daily = 0
+    weekly = 0
+    monthly = 0
+
+[[job]]
+  name = "zip-local"
+  engine = "zip"
+  source = "/work/haul/demo/seed"
+  cron = "0 6 1 * *"
+  paused = false
+  zip_password_ref = "vault:dev-zip"
+  [job.dest]
+    kind = "local"
+    remote = ""
+    path = "/work/haul/demo/zip-out"
+  [job.keep]
+    daily = 0
+    weekly = 0
+    monthly = 0
+
+[hooks]
+  [hooks.web]
+    url = "http://127.0.0.1:8999/hook"
+    [hooks.web.headers]
+      X-Haul-Demo = "vault:webhook-header"
+
+[vault]
+  path = ""

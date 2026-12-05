@@ -1,0 +1,10 @@
+haul
+haul.exe
+state/
+*.lock
+*.enc
+vault.enc
+out/
+zip-out/
+restic-repo/
+app/.nsh/
