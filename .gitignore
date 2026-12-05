@@ -1,8 +1,7 @@
+/demo/state/
+/demo/out/
+/demo/zip-out/
+/demo/restic-repo/
+/demo/vault.enc
 /haul-linux-arm64
-state/
-*.lock
-*.enc
-out/
-zip-out/
-restic-repo/
-/haul-v0.1.0-linux-arm64.tar.gz
+/haul
