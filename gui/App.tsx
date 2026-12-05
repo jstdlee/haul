@@ -131,7 +131,8 @@ interface CliPlan {
 // Haul CLI data layer (real actions only — no simulation)
 // ---------------------------------------------------------------------------
 
-const HAUL_BIN = "/work/haul/bin/haul";
+// Resolve the haul binary: HAUL_BIN env if set, else bare "haul" from PATH.
+const HAUL_BIN = process.env.HAUL_BIN || "haul";
 
 const firstLine = (s: string): string => {
   const line = (s ?? "").trim().split("\n")[0] ?? "";

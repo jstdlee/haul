@@ -25,6 +25,27 @@ go build -o haul ./cmd/haul
 
 Requires Linux (arm64/amd64). `restic` / `rsync` / `zip` are invoked when used by a job.
 
+## What's in a release
+
+Each `haul-vX.Y.Z-linux-<arch>.tar.gz` contains the **one Go binary in three named
+personalities** (single source tree):
+
+| file | invocation | what it does |
+|---|---|---|
+| `haul` | `haul <command>` | full CLI: config CRUD, validate/plan/dry-run/run, log/errors, vault, doctor |
+| `haul-daemon` | `ExecStart=/usr/local/bin/haul-daemon` | scheduler daemon (same binary; argv[0] dispatch) |
+| (embedded) | `haul gui` | extracts the bundled NSH GUI and launches it (needs `nsh` on PATH) |
+
+```ini
+# ~/.config/systemd/user/haul-daemon.service
+[Service]
+ExecStart=%h/.local/bin/haul-daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
 ## Quick start
 
 ```bash

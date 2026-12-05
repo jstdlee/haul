@@ -156,7 +156,7 @@ var rootCmd = &cobra.Command{
 func init() {
 	rootCmd.PersistentFlags().String("config", "", "config file path (default $HAUL_CONFIG or ~/.config/haul/haul.toml)")
 	versionCmd.Flags().Bool("json", false, "machine output")
-	rootCmd.AddCommand(versionCmd, configCmd, validateCmd, jobsCmd, remotesCmd, planCmd, runCmd, logCmd, errorsCmd, secretCmd, daemonCmd, hookCmd, doctorCmd)
+	rootCmd.AddCommand(versionCmd, configCmd, validateCmd, jobsCmd, remotesCmd, planCmd, runCmd, logCmd, errorsCmd, secretCmd, daemonCmd, hookCmd, doctorCmd, guiCmd)
 }
 
 // Execute runs the CLI.

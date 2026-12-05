@@ -33,13 +33,14 @@ jobs:
             -ldflags "-s -w -X main.Version=${GITHUB_REF_NAME}" \
             -o haul-linux-${{ matrix.goarch }} ./cmd/haul
           # cross-compiled: cannot execute on the runner; verify via ELF header instead
+          cp haul-linux-${{ matrix.goarch }} haul-daemon
           M=$(head -c 20 haul-linux-${{ matrix.goarch }} | od -An -tx1 | tr -s ' ')
           case "$M" in
             *" b7 00"*) echo "ELF machine: aarch64 ok" ;;
             *" 3e 00"*) echo "ELF machine: x86-64 ok" ;;
             *) echo "unexpected ELF machine: $M"; exit 1 ;;
           esac
-          tar czf haul-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz haul-linux-${{ matrix.goarch }}
+          tar czf haul-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz haul-linux-${{ matrix.goarch }} haul-daemon
           sha256sum haul-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz >> checksums.txt
 
       - name: release
