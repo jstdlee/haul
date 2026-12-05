@@ -16,8 +16,9 @@ import (
 	"haul/internal/vault"
 )
 
-// Version is the CLI version.
-const Version = "v0.1.0"
+// Version is the CLI version. Overridable at build time:
+//   go build -ldflags "-X haul/cmd/haul.Version=v1.2.3" ./cmd/haul
+var Version = "dev"
 
 // Exit codes (documented contract).
 const (

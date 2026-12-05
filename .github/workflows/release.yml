@@ -1,0 +1,41 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: vet + test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: build (static, version-stamped from tag)
+        run: |
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X main.Version=${GITHUB_REF_NAME}" \
+            -o haul-linux-${{ matrix.goarch }} ./cmd/haul
+          ./haul-linux-${{ matrix.goarch }} version
+          tar czf haul-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz haul-linux-${{ matrix.goarch }}
+          sha256sum haul-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz >> checksums.txt
+
+      - name: release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            haul-*.tar.gz
+            checksums.txt
