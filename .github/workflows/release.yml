@@ -73,11 +73,11 @@ jobs:
           NSH="$HOME/.nsh/bin/nsh"
           "$NSH" package --target linux -o pkg gui
           cp pkg/Haul.tar.gz "haul-gui-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz"
-          sha256sum "haul-gui-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" >> gui-checksums.txt
+          sha256sum "haul-gui-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" >> gui-checksums-${{ matrix.arch }}.txt
 
       - name: release GUI assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
             haul-gui-*.tar.gz
-            gui-checksums.txt
+            gui-checksums-*.txt
