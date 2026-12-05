@@ -32,7 +32,12 @@ jobs:
           CGO_ENABLED=0 go build -trimpath \
             -ldflags "-s -w -X main.Version=${GITHUB_REF_NAME}" \
             -o haul-linux-${{ matrix.goarch }} ./cmd/haul
-          ./haul-linux-${{ matrix.goarch }} version
+          # cross-compiled: cannot execute on the runner; verify via ELF header instead
+          case "$(head -c 20 haul-linux-${{ matrix.goarch }} | od -An -tx1 | tr -d ' \n')" in
+            *0xb7*) echo "ELF aarch64 ok" ;;
+            *0x3e*) echo "ELF x86-64 ok" ;;
+            *) echo "unexpected ELF machine"; exit 1 ;;
+          esac
           tar czf haul-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz haul-linux-${{ matrix.goarch }}
           sha256sum haul-${GITHUB_REF_NAME}-linux-${{ matrix.goarch }}.tar.gz >> checksums.txt
 
