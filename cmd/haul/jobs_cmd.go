@@ -22,7 +22,7 @@ var jobsCmd = &cobra.Command{
 type jobView struct {
 	Name           string         `json:"name"`
 	Engine         string         `json:"engine"`
-	Source         string         `json:"source,omitempty"`
+	Source         config.Source  `json:"source"`
 	Dest           config.Dest    `json:"dest"`
 	Cron           string         `json:"cron"`
 	Paused         bool           `json:"paused"`

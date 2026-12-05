@@ -13,13 +13,18 @@ import (
 
 // RemoteSpec is one remote to check. RsyncPort/SmbPort override the
 // standard 873/445 ports (0 = default); tests use them to point the
-// probes at local fake listeners.
+// probes at local fake listeners. Auth selects the authenticated-probe
+// mode ("key" | "password", empty = key if Key set else password);
+// Password is the resolved vault value ("" when unavailable) — the
+// caller resolves the secret, the probe package never opens the vault.
 type RemoteSpec struct {
 	Name      string
 	Host      string
 	Port      int // ssh port
 	User      string
 	Key       string // path to private key (optional)
+	Auth      string // "key" | "password" ("" = auto)
+	Password  string // resolved password material (optional, never logged)
 	RsyncPort int
 	SmbPort   int
 }
@@ -63,7 +68,9 @@ type Check struct {
 	ICMP       ICMPResult      `json:"icmp"`
 	TCP        map[string]bool `json:"tcp"` // keys: ssh, rsync, smb
 	SSHBanner  string          `json:"ssh_banner"`
+	SSHAuth    AuthResult      `json:"ssh_auth"` // authenticated ssh probe (key or password)
 	SFTP       SFTPResult      `json:"sftp"`
+	SMB        AuthResult      `json:"smb"` // authenticated smbclient probe
 	SmbDialect string          `json:"smb_dialect"`
 	Errors     []string        `json:"errors"`
 }
@@ -174,14 +181,77 @@ func CheckRemote(spec RemoteSpec, timeout time.Duration) Check {
 
 	wg.Wait()
 
-	// sftp: only meaningful when ssh is reachable and a key/user is configured.
-	if !c.TCP["ssh"] {
+	// Authenticated probes: layered AFTER reachability, in parallel.
+	// "untested" always carries a reason why the probe did not run.
+	authTimeout := timeout + 5*time.Second // ssh's own ConnectTimeout is 5s
+	hasAuthMaterial := func() bool {
+		switch effectiveAuth(spec) {
+		case "key":
+			return spec.Key != ""
+		case "password":
+			return spec.Password != ""
+		}
+		return false
+	}()
+
+	var wg2 sync.WaitGroup
+	run2 := func(f func()) {
+		wg2.Add(1)
+		go func() { defer wg2.Done(); f() }()
+	}
+
+	// ssh auth: real authenticated round-trip when material exists
+	switch {
+	case !c.TCP["ssh"]:
+		c.SSHAuth = untested("host:port unreachable")
+	case spec.User == "":
+		c.SSHAuth = untested("no user configured")
+	case !hasAuthMaterial:
+		c.SSHAuth = untested("no auth material for selected auth mode")
+	default:
+		run2(func() { c.SSHAuth = probeSSHAuth(spec, authTimeout) })
+	}
+
+	// smb auth: authenticated smbclient session when tooling + material exist
+	switch {
+	case !c.TCP["smb"]:
+		c.SMB = untested("smb port unreachable")
+	case spec.User == "" || spec.Password == "":
+		c.SMB = untested("no smb password material (user + password required)")
+	default:
+		run2(func() { c.SMB = probeSMBAuth(spec, authTimeout) })
+	}
+
+	// sftp: only meaningful when ssh is reachable and auth material exists.
+	switch {
+	case !c.TCP["ssh"]:
 		c.SFTP.Status = "untested"
 		c.SFTP.Reason = "host:port unreachable or no ssh banner"
-	} else if c.SFTP.Status == "" && (spec.User == "" || spec.Key == "") {
+	case spec.User == "":
 		c.SFTP.Status = "untested"
-		c.SFTP.Reason = "no user/key configured for sftp probe"
-	} else if c.SFTP.Status == "" && c.SSHBanner != "" {
+		c.SFTP.Reason = "no user configured for sftp probe"
+	case !hasAuthMaterial:
+		c.SFTP.Status = "untested"
+		c.SFTP.Reason = "no auth material for selected auth mode"
+	case c.SFTP.Status == "" && c.SSHBanner == "":
+		c.SFTP.Status = "untested"
+		c.SFTP.Reason = "no ssh banner"
+	case effectiveAuth(spec) == "password":
+		// password auth has no Go ssh path — external sshpass probe
+		run2(func() {
+			res := probeSFTPAuth(spec, authTimeout)
+			switch res.Status {
+			case "ok":
+				c.SFTP.Status = "ok"
+			case "untested":
+				c.SFTP.Status = "untested"
+				c.SFTP.Reason = res.Reason
+			default:
+				c.SFTP.Status = "fail"
+				c.SFTP.Reason = res.Detail
+			}
+		})
+	case c.SFTP.Status == "":
 		if err := probeSFTP(spec, timeout); err != nil {
 			c.SFTP.Status = "fail"
 			c.SFTP.Reason = err.Error()
@@ -189,6 +259,8 @@ func CheckRemote(spec RemoteSpec, timeout time.Duration) Check {
 			c.SFTP.Status = "ok"
 		}
 	}
+
+	wg2.Wait()
 	return c
 }
 

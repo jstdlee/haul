@@ -124,9 +124,11 @@ var doctorCmd = &cobra.Command{
 	},
 }
 
-// probeSpec converts a config remote into a probe spec.
+// probeSpec converts a config remote into a probe spec. Password is
+// filled in by the caller from the vault (the ref string itself must
+// never be used as auth material).
 func probeSpec(r config.Remote) probe.RemoteSpec {
-	return probe.RemoteSpec{Name: r.Name, Host: r.Host, Port: r.Port, User: r.User, Key: r.Key}
+	return probe.RemoteSpec{Name: r.Name, Host: r.Host, Port: r.Port, User: r.User, Key: r.Key, Auth: r.Auth}
 }
 
 // probeSummary renders a short human detail line for a check result.

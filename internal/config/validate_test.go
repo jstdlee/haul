@@ -14,11 +14,11 @@ func TestValidate(t *testing.T) {
 	base := func() *Config {
 		return &Config{
 			Version: 1,
-			Remote:  []Remote{{Name: "nas", Host: "192.168.8.10", Port: 22, User: "u"}},
+			Remote:  []Remote{{Name: "nas", Host: "192.168.8.10", Port: 22, User: "u", Key: "~/.ssh/id_ed25519"}},
 			Job: []Job{{
 				Name:   "dev",
 				Engine: "rsync",
-				Source: "/home/leilei/dev",
+				Source: Source{Path: "/home/leilei/dev"},
 				Dest:   Dest{Kind: "ssh", Remote: "nas", Path: "/backups/dev"},
 				Cron:   "0 4 * * *",
 			}},
@@ -39,7 +39,7 @@ func TestValidate(t *testing.T) {
 			c.Remote = append(c.Remote, Remote{Name: "nas", Host: "other"})
 		}, false, "duplicate remote name"},
 		{"dup job name", func(c *Config) {
-			c.Job = append(c.Job, Job{Name: "dev", Engine: "zip", Source: "/x", Dest: Dest{Kind: "local", Path: "/y"}, Cron: "* * * * *"})
+			c.Job = append(c.Job, Job{Name: "dev", Engine: "zip", Source: Source{Path: "/x"}, Dest: Dest{Kind: "local", Path: "/y"}, Cron: "* * * * *"})
 		}, false, "duplicate job name"},
 		{"bad engine", jobMods(func(j *Job) { j.Engine = "tar" }), false, "unknown engine"},
 		{"bad dest kind", jobMods(func(j *Job) { j.Dest.Kind = "s3" }), false, "unknown kind"},
@@ -49,7 +49,7 @@ func TestValidate(t *testing.T) {
 		{"local dest ok", jobMods(func(j *Job) { j.Dest = Dest{Kind: "local", Path: "/mnt/usb"} }), true, ""},
 		{"bad cron", jobMods(func(j *Job) { j.Cron = "0 4 * *" }), false, "cron"},
 		{"non-cron garbage", jobMods(func(j *Job) { j.Cron = "daily" }), false, "cron"},
-		{"restic needs source", jobMods(func(j *Job) { j.Engine = "restic"; j.Source = "" }), false, "restic needs source"},
+		{"restic needs source", jobMods(func(j *Job) { j.Engine = "restic"; j.Source = Source{} }), false, "restic needs source"},
 		{"restic needs dest", jobMods(func(j *Job) { j.Engine = "restic"; j.Dest.Path = "" }), false, "dest.path"},
 		{"empty job name", jobMods(func(j *Job) { j.Name = "" }), false, "name"},
 		{"empty remote name", func(c *Config) { c.Remote[0].Name = "" }, false, "name"},

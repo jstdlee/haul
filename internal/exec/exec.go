@@ -41,22 +41,30 @@ type Plan struct {
 	TmpDir      string            // non-empty for zip: temp dir token source
 	Desc        string            // human summary
 	zipPassword string            // zip engine: resolved archive password (never in argv)
+	sshPass     string            // ssh password auth: passed to sshpass via SSHPASS env (never argv)
 	secrets     []string          // secret values used, for output redaction
 }
 
-// Build creates the plan for a job. remote may be nil for local dests.
-// bandwidth is the global default bwlimit string ("" = unlimited).
-func Build(job config.Job, remote *config.Remote, bandwidth string, secrets SecretFunc) (*Plan, error) {
+// Build creates the plan for a job. destRemote may be nil for local
+// dests; srcRemote may be nil for local sources. bandwidth is the
+// global default bwlimit string ("" = unlimited).
+func Build(job config.Job, destRemote *config.Remote, srcRemote *config.Remote, bandwidth string, secrets SecretFunc) (*Plan, error) {
 	p := &Plan{Job: job.Name, Engine: job.Engine, Env: map[string]string{}}
 
 	destPath := job.Dest.Path
 	switch job.Engine {
 	case "restic":
+		if job.Source.IsRemote() {
+			return nil, fmt.Errorf("engine restic requires a local source (remote source is only supported by rsync)")
+		}
 		repo := destPath
 		switch job.Dest.Kind {
 		case "ssh":
+			if destRemote == nil {
+				return nil, fmt.Errorf("restic engine: unknown dest remote %q", job.Dest.Remote)
+			}
 			// restic's standard ssh backend: sftp:user@host:path
-			repo = fmt.Sprintf("sftp:%s@%s:%s", remote.User, remote.Host, destPath)
+			repo = fmt.Sprintf("sftp:%s@%s:%s", destRemote.User, destRemote.Host, destPath)
 		case "local":
 			repo = config.ExpandTilde(destPath)
 		default:
@@ -75,7 +83,7 @@ func Build(job config.Job, remote *config.Remote, bandwidth string, secrets Secr
 			p.Env["RESTIC_PASSWORD"] = pwd
 			p.secrets = append(p.secrets, pwd)
 		}
-		backup := []string{"restic", "backup", job.Source}
+		backup := []string{"restic", "backup", job.Source.Path}
 		p.Argv = append(p.Argv, backup)
 		if k := job.Keep; k.Daily > 0 || k.Weekly > 0 || k.Monthly > 0 {
 			forget := []string{"restic", "forget", "--prune"}
@@ -90,12 +98,40 @@ func Build(job config.Job, remote *config.Remote, bandwidth string, secrets Secr
 			}
 			p.Argv = append(p.Argv, forget)
 		}
-		p.Desc = fmt.Sprintf("restic backup %s → repo %s", job.Source, repo)
+		p.Desc = fmt.Sprintf("restic backup %s → repo %s", job.Source.String(), repo)
 
 	case "rsync":
 		argv := []string{"rsync", "-a", "--stats"}
-		if job.Dest.Kind == "ssh" {
-			argv = append(argv, "--compress", "-e", sshWrapper(remote))
+		var srcArg, dstArg string
+		switch {
+		case job.Source.IsRemote() && job.Dest.Kind == "ssh":
+			return nil, fmt.Errorf("rsync cannot have both a remote source and a remote dest (pull or push, not both)")
+		case job.Source.IsRemote():
+			// pull: rsync user@host:path <local dest>
+			if srcRemote == nil {
+				return nil, fmt.Errorf("rsync pull: unknown source remote %q", job.Source.Remote)
+			}
+			w, err := sshWrapper(srcRemote, secrets, p)
+			if err != nil {
+				return nil, err
+			}
+			argv = append(argv, "--compress", "-e", w)
+			srcArg = fmt.Sprintf("%s@%s:%s", srcRemote.User, srcRemote.Host, job.Source.Path)
+			dstArg = destPath
+		case job.Dest.Kind == "ssh":
+			if destRemote == nil {
+				return nil, fmt.Errorf("rsync push: unknown dest remote %q", job.Dest.Remote)
+			}
+			w, err := sshWrapper(destRemote, secrets, p)
+			if err != nil {
+				return nil, err
+			}
+			argv = append(argv, "--compress", "-e", w)
+			srcArg = job.Source.Path
+			dstArg = fmt.Sprintf("%s@%s:%s", destRemote.User, destRemote.Host, destPath)
+		default:
+			srcArg = job.Source.Path
+			dstArg = destPath
 		}
 		if len(job.RsyncOpts) > 0 {
 			argv = append(argv, job.RsyncOpts...)
@@ -106,15 +142,14 @@ func Build(job config.Job, remote *config.Remote, bandwidth string, secrets Secr
 		for _, ex := range job.Excludes {
 			argv = append(argv, "--exclude", ex)
 		}
-		if job.Dest.Kind == "ssh" {
-			argv = append(argv, job.Source, fmt.Sprintf("%s@%s:%s", remote.User, remote.Host, destPath))
-		} else {
-			argv = append(argv, job.Source, destPath)
-		}
+		argv = append(argv, srcArg, dstArg)
 		p.Argv = append(p.Argv, argv)
-		p.Desc = fmt.Sprintf("rsync %s → %s", job.Source, destDescribe(job.Dest, remote))
+		p.Desc = fmt.Sprintf("rsync %s → %s", srcDescribe(job.Source, srcRemote), destDescribe(job.Dest, destRemote))
 
 	case "zip":
+		if job.Source.IsRemote() {
+			return nil, fmt.Errorf("engine zip requires a local source (remote source is only supported by rsync)")
+		}
 		// M2: pack is haul's own Go code — AES-256 when zip_password_ref is
 		// set (github.com/alexmullins/zip), fixing the M1 `zip -P` deviation.
 		// The argv keeps the two-step pack+transfer shape:
@@ -134,10 +169,14 @@ func Build(job config.Job, remote *config.Remote, bandwidth string, secrets Secr
 			p.zipPassword = pwd
 			p.secrets = append(p.secrets, pwd)
 		}
-		p.Argv = append(p.Argv, []string{HaulSelf, "zip-pack", archive, job.Source})
-		p.Argv = append(p.Argv, transferArgv(archive, job, remote, bandwidth))
+		p.Argv = append(p.Argv, []string{HaulSelf, "zip-pack", archive, job.Source.Path})
+		transfer, err := transferArgv(archive, job, destRemote, bandwidth, secrets, p)
+		if err != nil {
+			return nil, err
+		}
+		p.Argv = append(p.Argv, transfer)
 		p.TmpDir = TmpToken
-		p.Desc = fmt.Sprintf("zip %s → %s (pack via haul AES-256 zip writer)", job.Source, destDescribe(job.Dest, remote))
+		p.Desc = fmt.Sprintf("zip %s → %s (pack via haul AES-256 zip writer)", job.Source.Path, destDescribe(job.Dest, destRemote))
 
 	default:
 		return nil, fmt.Errorf("unknown engine %q", job.Engine)
@@ -145,12 +184,45 @@ func Build(job config.Job, remote *config.Remote, bandwidth string, secrets Secr
 	return p, nil
 }
 
-func sshWrapper(r *config.Remote) string {
-	w := fmt.Sprintf("ssh -p %d", r.Port)
-	if r.Key != "" {
-		w += " -i " + config.ExpandTilde(r.Key)
+// sshWrapper builds the rsync `-e` ssh command for a remote, selecting
+// the auth mode: key (`-i <key>`) or password (`sshpass -e`, with the
+// password fed via the SSHPASS env var at run time — never argv, never
+// logs). Resolving the password may touch the vault, so it can fail.
+func sshWrapper(r *config.Remote, secrets SecretFunc, p *Plan) (string, error) {
+	w := fmt.Sprintf("ssh -p %d -o StrictHostKeyChecking=accept-new", r.Port)
+	switch r.EffectiveAuth() {
+	case "password":
+		pw, err := remotePassword(r, secrets)
+		if err != nil {
+			return "", err
+		}
+		p.sshPass = pw
+		p.secrets = append(p.secrets, pw)
+		return "sshpass -e " + w, nil
+	default: // key auth
+		if r.Key != "" {
+			w += " -i " + config.ExpandTilde(r.Key)
+		}
+		return w, nil
 	}
-	return w
+}
+
+// remotePassword resolves the remote's vault password ref.
+func remotePassword(r *config.Remote, secrets SecretFunc) (string, error) {
+	if r.Password == "" {
+		return "", fmt.Errorf("remote %q: password auth but no password vault ref is set", r.Name)
+	}
+	if secrets == nil {
+		return "", fmt.Errorf("remote %q: no secret lookup available", r.Name)
+	}
+	pw, err := secrets(strings.TrimPrefix(r.Password, "vault:"))
+	if err != nil {
+		return "", fmt.Errorf("remote %q password: %w", r.Name, err)
+	}
+	if pw == "" {
+		return "", fmt.Errorf("remote %q: password secret %q is empty", r.Name, r.Password)
+	}
+	return pw, nil
 }
 
 func destDescribe(d config.Dest, r *config.Remote) string {
@@ -160,18 +232,32 @@ func destDescribe(d config.Dest, r *config.Remote) string {
 	return d.Path
 }
 
+func srcDescribe(s config.Source, r *config.Remote) string {
+	if s.IsRemote() && r != nil {
+		return fmt.Sprintf("%s@%s:%s", r.User, r.Host, s.Path)
+	}
+	return s.Path
+}
+
 // transferArgv mirrors the rsync engine for the zip archive.
-func transferArgv(archive string, job config.Job, remote *config.Remote, bandwidth string) []string {
+func transferArgv(archive string, job config.Job, remote *config.Remote, bandwidth string, secrets SecretFunc, p *Plan) ([]string, error) {
 	argv := []string{"rsync", "-a", "--stats"}
 	if job.Dest.Kind == "ssh" {
-		argv = append(argv, "--compress", "-e", sshWrapper(remote))
+		if remote == nil {
+			return nil, fmt.Errorf("zip transfer: unknown dest remote %q", job.Dest.Remote)
+		}
+		w, err := sshWrapper(remote, secrets, p)
+		if err != nil {
+			return nil, err
+		}
+		argv = append(argv, "--compress", "-e", w)
 	}
 	dest := destDescribe(job.Dest, remote)
 	if !strings.HasSuffix(dest, "/") {
 		dest += "/"
 	}
 	argv = append(argv, archive, dest)
-	return argv
+	return argv, nil
 }
 
 // TmpPlaceholder is what dry-run shows in place of the private temp dir.
@@ -209,10 +295,15 @@ func replaceTmp(line []string, dir string) []string {
 }
 
 // RedactEnv returns env with all values redacted (for dry-run JSON).
+// SSHPASS appears (redacted) when the plan uses ssh password auth, so
+// consumers can see a secret is transported via the environment.
 func (p *Plan) RedactEnv() map[string]string {
 	m := map[string]string{}
 	for k := range p.Env {
 		m[k] = Redacted
+	}
+	if p.sshPass != "" {
+		m["SSHPASS"] = Redacted
 	}
 	return m
 }
@@ -271,6 +362,11 @@ func (p *Plan) Run(logw io.Writer, secrets SecretFunc) (*RunResult, error) {
 			for k, v := range p.Env {
 				cmd.Env = append(os.Environ(), k+"="+v)
 			}
+		}
+		if p.sshPass != "" {
+			// ssh password auth: sshpass reads the password from SSHPASS
+			// (env, never argv — so the secret never lands in `ps` output).
+			cmd.Env = append(os.Environ(), "SSHPASS="+p.sshPass)
 		}
 		err := cmd.Run()
 		if err != nil {

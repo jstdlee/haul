@@ -42,11 +42,20 @@ import type { ToastEntry } from "nsh/base";
 type Engine = "restic" | "rsync" | "zip";
 type JobStatus = "ok" | "failed" | "unknown" | "paused" | "running";
 
+type Source = {
+  type: "local";
+  path: string;
+} | {
+  type: "ssh";
+  remote: string;
+  path: string;
+};
+
 interface Job {
   id: string;
   name: string;
   engine: Engine;
-  source: string;
+  source: Source;
   dest: { type: "local"; path: string } | { type: "ssh"; remote: string; path: string };
   includes: string;
   excludes: string;
@@ -68,6 +77,8 @@ interface Remote {
   port: number;
   user: string;
   keyPath: string;
+  auth: "key" | "password";
+  passwordSet: boolean;
 }
 
 interface Run {
@@ -85,10 +96,12 @@ interface Run {
 
 // Raw shapes returned by the haul CLI (verify defensively at the boundary).
 
+type CliSource = string | { kind?: string; remote?: string; path?: string };
+
 interface CliJob {
   name: string;
   engine: string;
-  source: string;
+  source: CliSource;
   dest?: { kind?: string; remote?: string; path?: string };
   cron?: string;
   paused?: boolean;
@@ -108,6 +121,18 @@ interface CliRemote {
   port?: number;
   user?: string;
   key?: string;
+  auth?: string;
+  password?: string; // "set" | "" — never the secret
+}
+
+interface CliCheck {
+  icmp?: { status?: string; method?: string };
+  tcp?: Record<string, boolean>;
+  ssh_banner?: string;
+  ssh_auth?: { status?: string; detail?: string; reason?: string };
+  sftp?: { status?: string; reason?: string };
+  smb?: { status?: string; detail?: string; reason?: string };
+  smb_dialect?: string;
 }
 
 interface CliRun {
@@ -173,6 +198,15 @@ const haulJson = async <T,>(args: string[]): Promise<T | null> => {
   }
 };
 
+const mapSource = (s: CliSource | undefined): Source => {
+  if (typeof s === "string") return { type: "local", path: s };
+  const o = s ?? {};
+  if ((o.kind ?? "") === "ssh") {
+    return { type: "ssh", remote: o.remote ?? "", path: o.path ?? "" };
+  }
+  return { type: "local", path: typeof o.path === "string" ? o.path : "" };
+};
+
 const mapJob = (r: CliJob, plan?: CliPlan): Job => {
   const dest = r.dest ?? { kind: "local", path: "" };
   const isSsh = (dest.kind ?? "") === "ssh";
@@ -191,7 +225,7 @@ const mapJob = (r: CliJob, plan?: CliPlan): Job => {
     id: r.name,
     name: r.name,
     engine,
-    source: r.source ?? "",
+    source: mapSource(r.source),
     dest: isSsh
       ? { type: "ssh", remote: dest.remote ?? "", path: dest.path ?? "" }
       : { type: "local", path: dest.path ?? "" },
@@ -223,7 +257,11 @@ const jobToml = (j: Job): string => {
   const lines: string[] = [];
   lines.push(`name = "${tomlEscape(j.name)}"`);
   lines.push(`engine = "${j.engine}"`);
-  lines.push(`source = "${tomlEscape(j.source)}"`);
+  if (j.source.type === "ssh") {
+    lines.push(`source = { kind = "ssh", remote = "${tomlEscape(j.source.remote)}", path = "${tomlEscape(j.source.path)}" }`);
+  } else {
+    lines.push(`source = "${tomlEscape(j.source.path)}"`);
+  }
   lines.push(`cron = "${tomlEscape(j.cron)}"`);
   lines.push(`paused = ${j.paused ? "true" : "false"}`);
   const includes = j.includes.split(",").map((s) => s.trim()).filter(Boolean);
@@ -259,17 +297,6 @@ const jobToml = (j: Job): string => {
   return lines.join("\n");
 };
 
-const remoteToml = (r: { name: string; host: string; port: number; user: string; keyPath: string }): string => {
-  const lines = [
-    `name = "${tomlEscape(r.name)}"`,
-    `host = "${tomlEscape(r.host)}"`,
-    `port = ${r.port}`,
-    `user = "${tomlEscape(r.user)}"`,
-  ];
-  if (r.keyPath) lines.push(`key = "${tomlEscape(r.keyPath)}"`);
-  return lines.join("\n");
-};
-
 const refreshAll = async (): Promise<void> => {
   loadError.set("");
   const [jobsRes, remotesRes, logRes, planRes] = await Promise.all([
@@ -288,6 +315,8 @@ const refreshAll = async (): Promise<void> => {
         port: r.port ?? 22,
         user: r.user ?? "root",
         keyPath: r.key ?? "",
+        auth: r.auth === "password" ? "password" : "key",
+        passwordSet: r.password === "set",
       })),
     );
   }
@@ -338,6 +367,10 @@ const remotes = signal<Remote[]>([]);
 const runs = signal<Run[]>([]);
 const testingRemote = signal<string | null>(null);
 const addRemoteOpen = signal(false);
+// id of the remote being edited in the dialog; null = add mode
+const editRemoteId = signal<string | null>(null);
+// per-session last-check summary per remote id (from `remotes check --json`)
+const lastChecks = signal<Record<string, string>>({});
 
 // ---------------------------------------------------------------------------
 // Derived state
@@ -475,6 +508,15 @@ const destLabel = (j: Job, rs: Remote[]): string => {
   return dest.path;
 };
 
+const sourceLabel = (j: Job, rs: Remote[]): string => {
+  const src = j.source;
+  if (src.type === "ssh") {
+    const alias = rs.find((r) => r.id === src.remote)?.alias ?? "?";
+    return `${alias}:${src.path}`;
+  }
+  return src.path;
+};
+
 const CRON_RE = /^(\S+\s+){4}\S+$/;
 
 const PRESETS = [
@@ -503,6 +545,12 @@ const RUN_STATUSES = [
 const DEST_TYPES = [
   { value: "local", title: "Local path" },
   { value: "ssh", title: "SSH remote" },
+];
+
+// Source types: ssh (pull) is only selectable for engine = rsync.
+const SOURCE_TYPES = [
+  { value: "local", title: "Local path" },
+  { value: "ssh", title: "SSH remote (pull)" },
 ];
 
 const INPUT = "rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground";
@@ -572,37 +620,39 @@ const deleteJob = async (id: string) => {
   toast(`Deleted ${j.name}`);
 };
 
+// summarize a layered `remotes check --json` result into a short label
+const checkSummary = (c: CliCheck): string => {
+  const parts: string[] = [];
+  if (c.icmp?.status === "ok") parts.push("ping ok");
+  const t = c.tcp ?? {};
+  if (t.ssh) parts.push("tcp ssh ok");
+  if (c.ssh_banner) parts.push("ssh banner");
+  const a = c.ssh_auth ?? {};
+  if (a.status) parts.push(`ssh auth ${a.status}${a.reason ? ` (${a.reason})` : ""}`);
+  const s = c.sftp ?? {};
+  if (s.status) parts.push(`sftp ${s.status}`);
+  const m = c.smb ?? {};
+  if (m.status && m.status !== "untested") parts.push(`smb ${m.status}`);
+  return parts.join(" · ") || "unreachable";
+};
+
 const testRemote = async (id: string) => {
   if (testingRemote()) return;
   testingRemote.set(id);
-  const res = await haulRun(["remotes", "check", id]);
+  const res = await haulRun(["remotes", "check", id, "--json"], 30000);
   testingRemote.set(null);
   if (res.code !== 0) {
-    if (/not implemented/i.test(res.stderr) || /not implemented/i.test(res.stdout)) {
-      toast("checker unavailable (M2 in progress)");
-      return;
-    }
     toast(`${id}: ${firstLine(res.stderr) || "unreachable"}`);
     return;
   }
-  // Parse the checker output defensively: any shape must not crash.
-  let detail = "";
+  let summary = "";
   try {
-    const parsed: unknown = JSON.parse(res.stdout);
-    const items = Array.isArray(parsed) ? parsed : [parsed];
-    detail = items
-      .map((it) => {
-        const o = it as { probe?: string; kind?: string; name?: string; ok?: boolean };
-        return [o?.probe ?? o?.kind ?? o?.name ?? "", o?.ok === false ? "failed" : ""]
-          .filter(Boolean)
-          .join(":");
-      })
-      .filter(Boolean)
-      .join(", ");
+    summary = checkSummary(JSON.parse(res.stdout) as CliCheck);
   } catch {
-    detail = firstLine(res.stdout);
+    summary = firstLine(res.stdout);
   }
-  toast(detail ? `${id}: reachable · ${detail}` : `${id}: reachable`);
+  lastChecks.update((m) => ({ ...m, [id]: summary }));
+  toast(`${id}: ${summary}`);
 };
 
 const confirmDeleteRemote = async (id: string) => {
@@ -630,6 +680,46 @@ const confirmDeleteRemote = async (id: string) => {
 const openNewJob = () => {
   editing.set("new");
   activeTab.set("jobs");
+};
+
+// Runs the CLI with a secret fed on stdin (`--password-stdin` style):
+// spawn with a piped stdin, write once, close — the secret never rides
+// on argv and never appears in any log.
+const haulRunWithStdin = async (
+  args: string[],
+  stdinText: string,
+  timeoutMs = 30000,
+): Promise<{ code: number; stdout: string; stderr: string }> => {
+  return new Promise((resolve) => {
+    let child: import("process").ChildProcess;
+    try {
+      child = process.spawn(HAUL_BIN, args, { stdin: "pipe", timeoutMs });
+    } catch (err) {
+      resolve({ code: -1, stdout: "", stderr: (err as Error)?.message ?? String(err) });
+      return;
+    }
+    let out = "";
+    let errOut = "";
+    let done = false;
+    child.on("stdout", (t: string) => {
+      out += t;
+    });
+    child.on("stderr", (t: string) => {
+      errOut += t;
+    });
+    child.on("exit", (r: import("process").ExitResult) => {
+      if (done) return;
+      done = true;
+      try {
+        child.dispose();
+      } catch {
+        // already disposed
+      }
+      resolve({ code: r.code ?? -1, stdout: out, stderr: errOut });
+    });
+    child.write(stdinText);
+    child.end();
+  });
 };
 
 // ---------------------------------------------------------------------------
@@ -966,7 +1056,7 @@ function JobRow(props: { job: () => Job }) {
             </If>
           </View>
           <Text class="min-w-0 text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-            {`${props.job().source} → ${destLabel(props.job(), remotes())}`}
+            {`${sourceLabel(props.job(), remotes())} → ${destLabel(props.job(), remotes())}`}
           </Text>
           <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
             <ScheduleChip chip={props.job().chip} />
@@ -1046,7 +1136,9 @@ function Editor() {
 
   const name = signal(initial?.name ?? "");
   const engine = signal<Engine>(initial?.engine ?? "restic");
-  const source = signal(initial?.source ?? "");
+  const sourceType = signal<"local" | "ssh">(initial?.source.type === "ssh" ? "ssh" : "local");
+  const sourceRemote = signal(initial?.source.type === "ssh" ? initial.source.remote : "");
+  const sourcePath = signal(initial?.source.type === "ssh" ? initial.source.path : (initial?.source.type === "local" ? initial.source.path : ""));
   const destType = signal<"local" | "ssh">(initialDest.type);
   const remoteId = signal(initialDest.remote || remotes()[0]?.id || "");
   const destPath = signal(initialDest.path);
@@ -1065,7 +1157,14 @@ function Editor() {
   const bw = signal(initial?.rsync.bw ?? "");
   const attempted = signal(false);
 
-  const invalid = computed(() => !name().trim() || !source().trim() || !destPath().trim());
+  const invalid = computed(() => {
+    if (!name().trim() || !destPath().trim()) return true;
+    // engine lock: restic/zip always source local; rsync may pull over ssh
+    if (sourceType() === "ssh" && engine() === "rsync") {
+      return !sourcePath().trim() || !sourceRemote();
+    }
+    return !sourcePath().trim();
+  });
   const cronOk = computed(() => CRON_RE.test(cron().trim()));
   const scheduleChip = computed(() => {
     const p = PRESETS.find((x) => x.key === preset());
@@ -1085,7 +1184,10 @@ function Editor() {
       id: id === "new" ? name().trim() : id,
       name: name().trim(),
       engine: engine(),
-      source: source().trim(),
+      source:
+        engine() === "rsync" && sourceType() === "ssh"
+          ? { type: "ssh", remote: sourceRemote(), path: sourcePath().trim() }
+          : { type: "local", path: sourcePath().trim() },
       dest:
         destType() === "ssh"
           ? { type: "ssh", remote: remoteId(), path: destPath().trim() }
@@ -1167,11 +1269,33 @@ function Editor() {
               </Button>
             </View>
           </Field>
-          <Field label="Source path">
+          <Field label={engine() === "rsync" ? "Source type" : "Source type (rsync only · locked to local)"}>
+            <If
+              when={engine() === "rsync"}
+              else={
+                <View class="flex-row items-center rounded-lg border border-border bg-muted/40 px-3 py-2">
+                  <Text class="text-sm text-muted-foreground">Local path · rsync only</Text>
+                </View>
+              }
+            >
+              <Pick
+                items={SOURCE_TYPES}
+                value={sourceType()}
+                onChange={(v) => sourceType.set(v as "local" | "ssh")}
+                label={sourceType() === "ssh" ? "SSH remote (pull)" : "Local path"}
+              />
+            </If>
+          </Field>
+          <If when={engine() === "rsync" && sourceType() === "ssh"}>
+            <Field label="Source remote">
+              <Pick items={remoteItems()} value={sourceRemote()} onChange={(v) => sourceRemote.set(v)} label={remotes().find((r) => r.id === sourceRemote())?.alias ?? "pick a remote"} />
+            </Field>
+          </If>
+          <Field label={engine() === "rsync" && sourceType() === "ssh" ? "Path on source remote" : "Source path"}>
             <Input
-              value={source()}
-              onChange={({ value }) => source.set(value)}
-              placeholder="/data/photos"
+              value={sourcePath()}
+              onChange={({ value }) => sourcePath.set(value)}
+              placeholder={engine() === "rsync" && sourceType() === "ssh" ? "/volume1/photos" : "/data/photos"}
               autoCorrect={false}
               autoCapitalize="none"
               class={`${INPUT} font-mono`}
@@ -1346,6 +1470,10 @@ function RemoteMenu(props: { remote: () => Remote }) {
         </Button>
       }
     >
+      <MenuRow label="Edit" onSelect={() => {
+        editRemoteId.set(props.remote().id);
+        addRemoteOpen.set(true);
+      }} />
       <MenuRow
         label="Test connection"
         disabled={testingRemote() === props.remote().id}
@@ -1363,6 +1491,12 @@ function RemoteRow(props: { remote: () => Remote }) {
         <View class="min-w-0 flex-1 gap-1">
           <View class="flex-row flex-wrap items-center gap-2">
             <Text class="text-sm font-medium text-foreground">{props.remote().alias}</Text>
+            <View class="rounded-md border border-border px-1.5 py-0.5">
+              <Text class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground font-mono">{props.remote().auth}</Text>
+            </View>
+            <If when={props.remote().passwordSet}>
+              <Text class="text-[10px] text-muted-foreground font-mono">● password set</Text>
+            </If>
           </View>
           <Text class="text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
             {`${props.remote().user}@${props.remote().host}:${props.remote().port}`}
@@ -1370,6 +1504,11 @@ function RemoteRow(props: { remote: () => Remote }) {
           <If when={!!props.remote().keyPath}>
             <Text class="text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
               {`key · ${props.remote().keyPath}`}
+            </Text>
+          </If>
+          <If when={!!lastChecks()[props.remote().id]}>
+            <Text class="text-[11px] text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
+              {`last check · ${lastChecks()[props.remote().id]}`}
             </Text>
           </If>
           <If when={testingRemote() === props.remote().id}>
@@ -1385,23 +1524,33 @@ function RemoteRow(props: { remote: () => Remote }) {
   );
 }
 
-function AddRemoteDialog() {
-  const alias = signal("");
-  const host = signal("");
-  const port = signal("22");
-  const user = signal("");
-  const keyPath = signal("~/.ssh/id_ed25519");
+// Remote dialog — add and full edit. The password field is write-only:
+// blank in edit mode = unchanged; typed = overwrite. It is sent to
+// `remotes ... --password-stdin` via the child's stdin (never argv,
+// never a log), and there is no read-back of any secret anywhere.
+function RemoteDialog() {
+  const editId = editRemoteId();
+  const initial = editId ? (remotes().find((r) => r.id === editId) ?? null) : null;
+  const alias = signal(initial?.id ?? "");
+  const host = signal(initial?.host ?? "");
+  const port = signal(initial ? String(initial.port) : "22");
+  const user = signal(initial?.user ?? "");
+  const keyPath = signal(initial?.keyPath ?? (initial ? "" : "~/.ssh/id_ed25519"));
+  const auth = signal<"key" | "password">(initial?.auth ?? (initial ? "key" : "key"));
+  const password = signal(""); // write-only: never prefilled, never shown back
   const attempted = signal(false);
+  const saving = signal(false);
 
   const invalid = computed(() => !alias().trim() || !host().trim());
 
   const reset = () => {
-    alias.set("");
-    host.set("");
-    port.set("22");
-    user.set("");
-    keyPath.set("~/.ssh/id_ed25519");
     attempted.set(false);
+    password.set("");
+  };
+
+  const close = () => {
+    addRemoteOpen.set(false);
+    editRemoteId.set(null);
   };
 
   const save = async () => {
@@ -1409,21 +1558,47 @@ function AddRemoteDialog() {
       attempted.set(true);
       return;
     }
-    const text = remoteToml({
-      name: alias().trim(),
-      host: host().trim(),
-      port: toInt(port(), 22),
-      user: user().trim() || "root",
-      keyPath: keyPath().trim(),
-    });
-    const res = await haulRun(["remotes", "add", "--toml", text]);
+    saving.set(true);
+    const pwValue = password(); // sent to the child's stdin verbatim
+    const name = alias().trim();
+    let args: string[];
+    if (initial === null) {
+      args = [
+        "remotes", "add",
+        "--name", name,
+        "--host", host().trim(),
+        "--port", String(toInt(port(), 22)),
+        "--user", user().trim() || "root",
+        "--auth", auth(),
+      ];
+      if (keyPath().trim()) args = [...args, "--key", keyPath().trim()];
+    } else {
+      args = [
+        "remotes", "edit", initial.id,
+        "--host", host().trim(),
+        "--port", String(toInt(port(), 22)),
+        "--user", user().trim() || "root",
+        "--auth", auth(),
+      ];
+      if (name !== initial.id) args = [...args, "--new-name", name];
+      if (keyPath().trim() !== initial.keyPath) args = [...args, "--key", keyPath().trim()];
+    }
+    const res = pwValue
+      ? await haulRunWithStdin([...args, "--password-stdin"], `${pwValue}\n`)
+      : await haulRun(args);
+    saving.set(false);
     if (res.code !== 0) {
-      toast(firstLine(res.stderr) || `add failed · exit ${res.code}`);
+      toast(firstLine(res.stderr) || `save failed · exit ${res.code}`);
       return;
     }
     await refreshAll();
-    addRemoteOpen.set(false);
-    toast(`Added ${alias().trim()}`);
+    close();
+    const warnings = firstLine(res.stderr);
+    if (warnings) {
+      toast(`Saved ${name} · ${warnings}`);
+    } else {
+      toast(initial === null ? `Added ${name}` : `Saved ${name}`);
+    }
   };
 
   return (
@@ -1433,15 +1608,16 @@ function AddRemoteDialog() {
       onOpenChange={({ open }) => {
         addRemoteOpen.set(open);
         if (open) reset();
+        if (!open) close();
       }}
       backdropClass="bg-black/40"
       class="m-auto w-[380px] max-w-[90%] gap-3 rounded-2xl border border-border bg-card p-5"
-      accessibilityLabel="Add remote"
+      accessibilityLabel={initial === null ? "Add remote" : "Edit remote"}
     >
-      <Text class="text-base font-semibold text-foreground">Add remote</Text>
+      <Text class="text-base font-semibold text-foreground">{initial === null ? "Add remote" : `Edit ${initial.id}`}</Text>
       <Scroll class="max-h-[420px]">
         <View class="gap-3">
-          <Field label="Alias">
+          <Field label="Name">
             <Input value={alias()} onChange={({ value }) => alias.set(value)} placeholder="nas" autoCorrect={false} autoCapitalize="none" class={INPUT} />
           </Field>
           <View class="flex-row gap-2">
@@ -1459,20 +1635,42 @@ function AddRemoteDialog() {
           <Field label="User">
             <Input value={user()} onChange={({ value }) => user.set(value)} placeholder="leilei" autoCorrect={false} autoCapitalize="none" class={`${INPUT} font-mono`} />
           </Field>
-          <Field label="Auth key path">
-            <Input value={keyPath()} onChange={({ value }) => keyPath.set(value)} autoCorrect={false} autoCapitalize="none" class={`${INPUT} font-mono`} />
+          <Field label="Auth">
+            <Pick
+              items={[{ value: "key", title: "Key" }, { value: "password", title: "Password" }]}
+              value={auth()}
+              onChange={(v) => auth.set(v === "password" ? "password" : "key")}
+              label={auth() === "password" ? "Password" : "Key"}
+            />
           </Field>
+          <If when={auth() === "key"}>
+            <Field label="Key path">
+              <Input value={keyPath()} onChange={({ value }) => keyPath.set(value)} autoCorrect={false} autoCapitalize="none" class={`${INPUT} font-mono`} />
+            </Field>
+          </If>
+          <If when={auth() === "password"}>
+            <Field label={initial?.passwordSet ? "Password (•••••• set · blank = unchanged)" : "Password"}>
+              <Input
+                value={password()}
+                onChange={({ value }) => password.set(value)}
+                placeholder={initial?.passwordSet ? "•••••• (set)" : "type to set"}
+                autoCorrect={false}
+                autoCapitalize="none"
+                class={`${INPUT} font-mono`}
+              />
+            </Field>
+          </If>
           <If when={attempted() && invalid()}>
-            <Text class="text-xs text-destructive">Alias and host are required.</Text>
+            <Text class="text-xs text-destructive">Name and host are required.</Text>
           </If>
         </View>
       </Scroll>
       <View class="flex-row justify-end gap-2">
-        <Button onPress={() => addRemoteOpen.set(false)} class="rounded-lg border border-border px-4 py-2.5 active:bg-muted">
+        <Button onPress={close} class="rounded-lg border border-border px-4 py-2.5 active:bg-muted">
           <Text class="text-sm text-foreground">Cancel</Text>
         </Button>
-        <Button onPress={save} class="rounded-lg bg-primary px-4 py-2.5 active:bg-primary/90">
-          <Text class="text-sm font-medium text-primary-foreground">Save</Text>
+        <Button onPress={save} disabled={saving()} class="rounded-lg bg-primary px-4 py-2.5 active:bg-primary/90">
+          <Text class="text-sm font-medium text-primary-foreground">{saving() ? "Saving…" : "Save"}</Text>
         </Button>
       </View>
     </Dialog>
@@ -1498,7 +1696,7 @@ function Remotes() {
           </If>
         </View>
       </Scroll>
-      <AddRemoteDialog />
+      <RemoteDialog />
     </View>
   );
 }
@@ -1511,9 +1709,8 @@ function Remotes() {
 const shapeOf = (jobName: string): string => {
   const j = jobs().find((x) => x.name === jobName);
   if (!j) return "";
-  const d = j.dest;
-  const dst = d.type === "ssh" ? `${d.remote}:${d.path}` : d.path;
-  return `${j.source} → ${dst}`;
+  const dst = j.dest.type === "ssh" ? `${j.dest.remote}:${j.dest.path}` : j.dest.path;
+  return `${sourceLabel(j, remotes())} → ${dst}`;
 };
 
 function HistoryRow(props: { run: () => Run }) {

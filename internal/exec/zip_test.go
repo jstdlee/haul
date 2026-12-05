@@ -170,11 +170,11 @@ func TestZipPlanArgvShape(t *testing.T) {
 	j := config.Job{
 		Name:           "zipjob",
 		Engine:         "zip",
-		Source:         filepath.Join(t.TempDir(), "src"),
+		Source:         config.Source{Path: filepath.Join(t.TempDir(), "src")},
 		Dest:           config.Dest{Kind: "local", Path: filepath.Join(t.TempDir(), "out")},
 		ZipPasswordRef: "vault:dev-zip",
 	}
-	plan, err := Build(j, nil, "", lookup)
+	plan, err := Build(j, nil, nil, "", lookup)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestZipPlanArgvShape(t *testing.T) {
 	if pack[0] != HaulSelf || pack[1] != "zip-pack" {
 		t.Fatalf("pack step = %v, want [%s zip-pack ...]", pack, HaulSelf)
 	}
-	if !strings.HasSuffix(pack[2], "zipjob.zip") || pack[3] != j.Source {
+	if !strings.HasSuffix(pack[2], "zipjob.zip") || pack[3] != j.Source.Path {
 		t.Fatalf("pack argv = %v", pack)
 	}
 	if plan.Argv[1][0] != "rsync" {
@@ -211,9 +211,9 @@ func TestZipPlanArgvShape(t *testing.T) {
 	}
 	// plain zip job: no vault lookup at all
 	plain := config.Job{Name: "zipplain", Engine: "zip",
-		Source: filepath.Join(t.TempDir(), "src"),
+		Source: config.Source{Path: filepath.Join(t.TempDir(), "src")},
 		Dest:   config.Dest{Kind: "local", Path: filepath.Join(t.TempDir(), "out")}}
-	p2, err := Build(plain, nil, "", lookup)
+	p2, err := Build(plain, nil, nil, "", lookup)
 	if err != nil {
 		t.Fatalf("Build plain: %v", err)
 	}

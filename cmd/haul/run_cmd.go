@@ -51,8 +51,15 @@ func doRun(cmd *cobra.Command, lc loadCfg, j config.Job, dry bool) {
 			Failf(ExitUsage, "job %q: unknown remote %q", j.Name, j.Dest.Remote)
 		}
 	}
+	var srcRemote *config.Remote
+	if j.Source.IsRemote() {
+		srcRemote = lc.cfg.RemoteByName(j.Source.Remote)
+		if srcRemote == nil {
+			Failf(ExitUsage, "job %q: unknown source remote %q", j.Name, j.Source.Remote)
+		}
+	}
 
-	plan, err := exec.Build(j, remote, lc.cfg.Defaults.Bandwidth, lc.secretLookup())
+	plan, err := exec.Build(j, remote, srcRemote, lc.cfg.Defaults.Bandwidth, lc.secretLookup())
 	if err != nil {
 		if isVaultErr(err) {
 			Failf(ExitVault, "%v", err)
@@ -127,7 +134,14 @@ func runJobReal(lc loadCfg, j config.Job, trigger string) (*state.Entry, error) 
 	if j.Dest.Kind == "ssh" {
 		remote = lc.cfg.RemoteByName(j.Dest.Remote)
 	}
-	plan, err := exec.Build(j, remote, lc.cfg.Defaults.Bandwidth, lc.secretLookup())
+	var srcRemote *config.Remote
+	if j.Source.IsRemote() {
+		srcRemote = lc.cfg.RemoteByName(j.Source.Remote)
+		if srcRemote == nil {
+			return nil, &preRunError{ExitUsage, fmt.Sprintf("job %q: unknown source remote %q", j.Name, j.Source.Remote)}
+		}
+	}
+	plan, err := exec.Build(j, remote, srcRemote, lc.cfg.Defaults.Bandwidth, lc.secretLookup())
 	if err != nil {
 		if isVaultErr(err) {
 			return nil, &preRunError{ExitVault, err.Error()}

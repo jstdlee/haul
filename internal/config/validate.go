@@ -54,6 +54,11 @@ func (c *Config) SecretNames() []string {
 			add(n)
 		}
 	}
+	for i := range c.Remote {
+		for _, n := range secretRefs(c.Remote[i].Password) {
+			add(n)
+		}
+	}
 	for _, h := range []*Hooks{c.Hooks} {
 		scanHookSecrets(h, add)
 	}
@@ -151,6 +156,17 @@ func (c *Config) Validate() Result {
 		if r.Port < 0 || r.Port > 65535 {
 			fail(errP(base, "port", fmt.Sprintf("out of range: %d", r.Port)))
 		}
+		switch r.Auth {
+		case "", "key", "password":
+		default:
+			fail(errP(base, "auth", fmt.Sprintf("unknown auth %q (want \"key\" or \"password\")", r.Auth)))
+		}
+		if r.Password != "" && !vaultRefRe.MatchString(r.Password) {
+			fail(errP(base, "password", fmt.Sprintf("plaintext password in config is not allowed — store it in the vault (`haul remotes edit %s --password-stdin`) and reference it as \"vault:<name>\"", r.Name)))
+		}
+		if r.EffectiveAuth() == "password" && r.Password == "" {
+			fail(errP(base, "password", fmt.Sprintf("empty (auth resolves to \"password\" but no password vault ref is set)")))
+		}
 	}
 
 	jobNames := map[string]bool{}
@@ -177,6 +193,22 @@ func (c *Config) Validate() Result {
 			fail(errP(base, "engine", fmt.Sprintf("unknown engine %q (want one of %s)", j.Engine, strings.Join(Engines, "|"))))
 		}
 
+		// source: local path (kind ""/local) or ssh remote (pull, rsync only)
+		switch j.Source.Kind {
+		case "", "local":
+		case "ssh":
+			if j.Source.Remote == "" {
+				fail(errP(base, "source", "empty remote name for ssh source"))
+			} else if !remoteNames[j.Source.Remote] {
+				fail(errP(base, "source", fmt.Sprintf("unknown remote %q (no [[remote]] with that name)", j.Source.Remote)))
+			}
+			if j.Source.Path == "" {
+				fail(errP(base, "source", "empty path for ssh source"))
+			}
+		default:
+			fail(errP(base, "source", fmt.Sprintf("unknown kind %q (want \"local\" or \"ssh\")", j.Source.Kind)))
+		}
+
 		switch j.Dest.Kind {
 		case "local":
 			if j.Dest.Path == "" {
@@ -199,18 +231,25 @@ func (c *Config) Validate() Result {
 
 		switch j.Engine {
 		case "restic":
-			if j.Source == "" {
+			if j.Source.IsRemote() {
+				fail(errP(base, "source", "engine restic requires a local source (remote source is only supported by rsync)"))
+			} else if j.Source.Path == "" {
 				fail(errP(base, "source", "empty (restic needs source)"))
 			}
 			if j.Dest.Path == "" {
 				fail(errP(base, "dest.path", "empty (restic needs dest)"))
 			}
 		case "rsync":
-			if j.Source == "" {
+			if j.Source.Path == "" {
 				fail(errP(base, "source", "empty (rsync needs source)"))
 			}
+			if j.Source.IsRemote() && j.Dest.Kind == "ssh" {
+				fail(errP(base, "source", "rsync cannot have both a remote source and a remote dest (pull or push, not both)"))
+			}
 		case "zip":
-			if j.Source == "" {
+			if j.Source.IsRemote() {
+				fail(errP(base, "source", "engine zip requires a local source (remote source is only supported by rsync)"))
+			} else if j.Source.Path == "" {
 				fail(errP(base, "source", "empty (zip needs source)"))
 			}
 			if j.ZipPasswordRef != "" && !vaultRefRe.MatchString(j.ZipPasswordRef) {
@@ -244,6 +283,18 @@ func (c *Config) Validate() Result {
 	}
 
 	return c.finish(problems)
+}
+
+// RemotePath returns the validation path of the named remote
+// ("remote[i]"), or "" when absent. The remotes add/edit commands use it
+// to filter full-config validation to the touched remote.
+func (c *Config) RemotePath(name string) string {
+	for i := range c.Remote {
+		if c.Remote[i].Name == name {
+			return fmt.Sprintf("remote[%d]", i)
+		}
+	}
+	return ""
 }
 
 // finish splits problems into errors/warnings and sets OK.
