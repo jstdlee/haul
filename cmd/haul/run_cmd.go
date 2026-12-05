@@ -79,6 +79,9 @@ func doRun(cmd *cobra.Command, lc loadCfg, j config.Job, dry bool) {
 			return
 		}
 		fmt.Printf("dry-run %s (%s): nothing executes\n", j.Name, j.Engine)
+		if plan.RemoteNote != "" {
+			fmt.Println("  # " + plan.RemoteNote)
+		}
 		for _, argv := range out {
 			fmt.Println("  " + shellQuote(argv))
 			fmt.Println("  " + jsonLine(argv))
@@ -188,6 +191,7 @@ func runJobReal(lc loadCfg, j config.Job, trigger string) (*state.Entry, error) 
 		DurationMS: res.Duration.Milliseconds(),
 		Bytes:      res.Bytes,
 		Snapshot:   res.Snapshot,
+		ZipCipher:  res.ZipCipher,
 		Trigger:    trigger,
 	}
 	if res.Err != nil {

@@ -248,7 +248,14 @@ func (c *Config) Validate() Result {
 			}
 		case "zip":
 			if j.Source.IsRemote() {
-				fail(errP(base, "source", "engine zip requires a local source (remote source is only supported by rsync)"))
+				// M3b: remote source packs the archive on the remote host
+				// (ssh zip, D-specified mechanism) then uploads it.
+				if j.Dest.Kind == "ssh" {
+					fail(errP(base, "source", "zip with a remote source requires a local dest (pack→pull→push twice is not supported)"))
+				}
+				if j.ZipPasswordRef == "" {
+					fail(errP(base, "zip_password_ref", "required when the source is remote (the remote pack is encrypted)"))
+				}
 			} else if j.Source.Path == "" {
 				fail(errP(base, "source", "empty (zip needs source)"))
 			}

@@ -7,7 +7,9 @@
 package probe
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -34,25 +36,49 @@ func probeFail(detail string) AuthResult {
 // lookPath is a var so tests can stub the PATH search.
 var lookPath = exec.LookPath
 
-// runProbe executes argv with extra env entries under a wall-clock
-// timeout. Returns the exit code (124 = our timeout, 127 = launch
-// failure) and the combined output. Var so tests can stub the runner.
-var runProbe = func(argv []string, env []string, timeout time.Duration) (int, string) {
+// runProbe executes argv with extra env entries and an optional stdin
+// payload under a wall-clock timeout. Returns exit code (124 = our
+// timeout, 127 = launch failure), stdout and stderr SEPARATELY — the
+// sftp probe reads a binary reply from stdout and must not have the
+// ssh client's stderr (host-key warnings etc.) shift its byte offsets.
+// Var so tests can stub the runner.
+var runProbe = func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = append(os.Environ(), env...)
-	out, err := cmd.CombinedOutput()
+	var outBuf, errBuf bytes.Buffer
+	if len(stdin) > 0 {
+		// Write the stdin payload and hold the pipe open for a short
+		// grace period: closing it immediately races the server's
+		// reply (observed with OpenSSH sftp: EOF swallowed the VERSION
+		// packet before it was read).
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			return 127, "", err.Error()
+		}
+		cmd.Stdin = pr
+		pw.Write(stdin)
+		go func() {
+			time.Sleep(1200 * time.Millisecond) // verified empirically: 500ms can still race
+			pw.Close()
+		}()
+		defer pr.Close()
+	}
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	stdout, stderr := outBuf.String(), errBuf.String()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return 124, fmt.Sprintf("timed out after %s", timeout)
+			return 124, stdout, "timed out after " + timeout.String()
 		}
 		if ee, ok := err.(*exec.ExitError); ok {
-			return ee.ExitCode(), string(out)
+			return ee.ExitCode(), stdout, stderr
 		}
-		return 127, err.Error()
+		return 127, stdout, err.Error()
 	}
-	return 0, string(out)
+	return 0, stdout, stderr
 }
 
 // redact scrubs secret values out of any text that may reach the check
@@ -112,8 +138,8 @@ func probeSSHAuth(spec RemoteSpec, timeout time.Duration) AuthResult {
 			"-i", expandTilde(spec.Key),
 			"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
 			spec.User + "@" + spec.Host, "true"}
-		exit, out := runProbe(argv, nil, timeout)
-		out = redact(out, secret)
+		exit, sout, serr := runProbe(argv, nil, timeout, nil)
+		out := redact(sout+"\n"+serr, secret)
 		if exit == 0 {
 			return probeOK("key auth accepted by " + spec.User + "@" + spec.Host)
 		}
@@ -128,8 +154,8 @@ func probeSSHAuth(spec RemoteSpec, timeout time.Duration) AuthResult {
 		argv := []string{"sshpass", "-e", "ssh", "-p", strconv.Itoa(spec.Port),
 			"-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
 			spec.User + "@" + spec.Host, "true"}
-		exit, out := runProbe(argv, []string{"SSHPASS=" + spec.Password}, timeout)
-		out = redact(out, secret)
+		exit, sout, serr := runProbe(argv, []string{"SSHPASS=" + spec.Password}, timeout, nil)
+		out := redact(sout+"\n"+serr, secret)
 		if exit == 0 {
 			return probeOK("password auth accepted by " + spec.User + "@" + spec.Host)
 		}
@@ -148,23 +174,41 @@ func probeSFTPAuth(spec RemoteSpec, timeout time.Duration) AuthResult {
 		return untested("sshpass not installed")
 	}
 	argv := []string{"sshpass", "-e", "ssh", "-p", strconv.Itoa(spec.Port),
-		"-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+		"-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
 		spec.User + "@" + spec.Host, "-s", "sftp"}
-	exit, out := runProbe(argv, []string{"SSHPASS=" + spec.Password}, timeout)
-	out = redact(out, spec.Password)
-	if exit == 0 && isSFTPReply(out) {
-		return probeOK(fmt.Sprintf("sftp subsystem answered (protocol v%d)", out[4]))
+	// A real SFTP client sends SSH_FXP_INIT first: uint32 length=5, byte
+	// type=1 (SSH_FILEXFER_INIT), uint32 client version=3. Some servers
+	// only send their VERSION reply after seeing it.
+	initPkt := []byte{0x00, 0x00, 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x03}
+	exit, stdout, stderr := runProbe(argv, []string{"SSHPASS=" + spec.Password}, timeout, initPkt)
+	_ = redact(stderr, spec.Password) // stderr may carry host-key noise; never returned raw
+	if isSFTPReply(stdout) {
+		return probeOK(fmt.Sprintf("sftp subsystem answered (protocol v%d)", stdout[4]))
 	}
-	if exit == 0 {
-		return probeFail("no sftp version reply")
+	if exit == 0 || strings.Contains(stderr, "closed") {
+		return untested("sftp channel opened but no version reply (server may not expose sftp)")
 	}
+	out := redact(stdout+"\n"+stderr, spec.Password)
 	return probeFail(lastLine(out))
 }
 
 // isSFTPReply checks for an SFTP INIT/VERSION reply: a length-prefixed
 // packet whose 5th byte is the protocol version (2 or 3 in practice).
 func isSFTPReply(out string) bool {
-	return len(out) >= 5 && out[4] >= 1 && out[4] <= 6
+	if len(out) >= 5 && out[4] >= 1 && out[4] <= 6 {
+		return true
+	}
+	// Fallback: scan for an SSH_FILEXFER_VERSION byte (2) whose 4-byte
+	// big-endian length prefix matches the remaining bytes.
+	for i := 4; i < len(out); i++ {
+		if out[i] != 2 {
+			continue
+		}
+		if n := binary.BigEndian.Uint32([]byte(out[i-4 : i])); int(n) == len(out)-i-1 {
+			return true
+		}
+	}
+	return false
 }
 
 // probeSMBAuth opens an authenticated smbclient session and lists
@@ -186,8 +230,8 @@ func probeSMBAuth(spec RemoteSpec, timeout time.Duration) AuthResult {
 	port := spec.smbPort()
 	argv := []string{"smbclient", "-L", "//" + spec.Host, "-p", strconv.Itoa(port),
 		"-U", spec.User + "%" + spec.Password, "-m", "SMB3"}
-	exit, out := runProbe(argv, nil, timeout)
-	out = redact(out, spec.Password)
+	exit, sout, serr := runProbe(argv, nil, timeout, nil)
+	out := redact(sout+"\n"+serr, spec.Password)
 	if exit == 0 {
 		return probeOK("smb session established, share list received")
 	}

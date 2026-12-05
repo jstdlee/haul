@@ -8,7 +8,7 @@ import (
 )
 
 // stubs for lookPath/runProbe (restore after each test)
-func stubTools(t *testing.T, tools map[string]bool, runner func(argv []string, env []string, timeout time.Duration) (int, string)) {
+func stubTools(t *testing.T, tools map[string]bool, runner func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string)) {
 	t.Helper()
 	origLook, origRun := lookPath, runProbe
 	t.Cleanup(func() { lookPath, runProbe = origLook, origRun })
@@ -41,11 +41,11 @@ func TestSSHAuthPathSelection(t *testing.T) {
 	}
 
 	// key auth, ssh present, runner ok → ok
-	stubTools(t, map[string]bool{"ssh": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
+	stubTools(t, map[string]bool{"ssh": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
 		if argv[0] != "ssh" || !strings.Contains(strings.Join(argv, " "), "BatchMode=yes") {
 			t.Errorf("key argv = %v", argv)
 		}
-		return 0, ""
+		return 0, "", ""
 	})
 	if r := probeSSHAuth(RemoteSpec{Host: "h", Port: 22, User: "u", Key: "~/.ssh/k"}, time.Second); r.Status != "ok" {
 		t.Errorf("key auth = %+v", r)
@@ -59,7 +59,7 @@ func TestSSHAuthPathSelection(t *testing.T) {
 	}
 
 	// password auth, sshpass present → runner gets SSHPASS env, not argv
-	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
+	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
 		if argv[0] != "sshpass" || argv[1] != "-e" {
 			t.Errorf("password argv = %v", argv)
 		}
@@ -75,15 +75,15 @@ func TestSSHAuthPathSelection(t *testing.T) {
 		if !found {
 			t.Errorf("SSHPASS env missing: %v", env)
 		}
-		return 0, ""
+		return 0, "", ""
 	})
 	if r := probeSSHAuth(RemoteSpec{Host: "h", Port: 22, User: "u", Password: "pw"}, time.Second); r.Status != "ok" {
 		t.Errorf("password auth = %+v", r)
 	}
 
 	// password auth, wrong password → failed with redacted output
-	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
-		return 255, "Permission denied (secret-pw)\n"
+	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
+		return 255, "Permission denied (secret-pw)\n", ""
 	})
 	r = probeSSHAuth(RemoteSpec{Host: "h", Port: 22, User: "u", Password: "secret-pw"}, time.Second)
 	if r.Status != "failed" {
@@ -112,19 +112,19 @@ func TestSMBAuthPathSelection(t *testing.T) {
 		t.Errorf("no smbclient = %+v", r)
 	}
 	// ok path: argv carries user%pass (smbclient's only scripted way)
-	stubTools(t, map[string]bool{"smbclient": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
+	stubTools(t, map[string]bool{"smbclient": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
 		if argv[0] != "smbclient" {
 			t.Errorf("argv = %v", argv)
 		}
-		return 0, "Sharename Type Comment\n"
+		return 0, "Sharename Type Comment\n", ""
 	})
 	r := probeSMBAuth(RemoteSpec{Host: "h", Port: 445, User: "u", Password: "pw"}, time.Second)
 	if r.Status != "ok" {
 		t.Errorf("smb ok path = %+v", r)
 	}
 	// failed path: output with the password must be redacted
-	stubTools(t, map[string]bool{"smbclient": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
-		return 1, "NT_STATUS_LOGON_FAILURE my-secret-pw\n"
+	stubTools(t, map[string]bool{"smbclient": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
+		return 1, "NT_STATUS_LOGON_FAILURE my-secret-pw\n", ""
 	})
 	r = probeSMBAuth(RemoteSpec{Host: "h", Port: 445, User: "u", Password: "my-secret-pw"}, time.Second)
 	if r.Status != "failed" || strings.Contains(r.Detail, "my-secret-pw") {
@@ -139,18 +139,18 @@ func TestProbeSFTPAuth(t *testing.T) {
 		t.Errorf("sftp no sshpass = %+v", r)
 	}
 	// sshpass present, server sends a version packet → ok
-	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
-		return 0, "\x00\x00\x00\x1a\x06openssh-extensions"
+	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
+		return 0, "\x00\x00\x00\x1a\x06openssh-extensions", ""
 	})
 	r := probeSFTPAuth(RemoteSpec{Host: "h", Port: 22, User: "u", Password: "pw"}, time.Second)
 	if r.Status != "ok" {
 		t.Errorf("sftp version reply = %+v", r)
 	}
-	// exit 0 but no reply → failed
-	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
-		return 0, ""
+	// exit 0 but no reply → untested (honest: channel opened, no version reply)
+	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
+		return 0, "", ""
 	})
-	if r := probeSFTPAuth(RemoteSpec{Host: "h", Port: 22, User: "u", Password: "pw"}, time.Second); r.Status != "failed" {
+	if r := probeSFTPAuth(RemoteSpec{Host: "h", Port: 22, User: "u", Password: "pw"}, time.Second); r.Status != "untested" {
 		t.Errorf("sftp empty reply = %+v", r)
 	}
 }
@@ -162,10 +162,10 @@ func TestCheckRemoteFakeSSHWithAuth(t *testing.T) {
 	defer stop()
 	host, port := splitAddr(t, addr)
 
-	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration) (int, string) {
+	stubTools(t, map[string]bool{"sshpass": true}, func(argv []string, env []string, timeout time.Duration, stdin []byte) (int, string, string) {
 		// one stub serves both the ssh auth round-trip and the sftp
 		// subsystem probe: exit 0 + an SFTP INIT/VERSION packet
-		return 0, "\x00\x00\x00\x1a\x03posix-rename@openssh.com"
+		return 0, "\x00\x00\x00\x1a\x03posix-rename@openssh.com", ""
 	})
 	c := CheckRemote(RemoteSpec{
 		Name: "self", Host: host, Port: port, User: "u", Auth: "password", Password: "pw",

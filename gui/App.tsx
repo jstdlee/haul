@@ -547,7 +547,7 @@ const DEST_TYPES = [
   { value: "ssh", title: "SSH remote" },
 ];
 
-// Source types: ssh (pull) is only selectable for engine = rsync.
+// Source types: ssh (pull) is selectable for engine = rsync or zip (zip packs on the remote, then uploads).
 const SOURCE_TYPES = [
   { value: "local", title: "Local path" },
   { value: "ssh", title: "SSH remote (pull)" },
@@ -1000,6 +1000,9 @@ function Dashboard() {
                 <StatusDot status={r().status === "running" ? "running" : r().status === "failed" ? "failed" : "ok"} />
                 <Text class="shrink-0 text-xs text-muted-foreground font-mono tabular-nums">{r().when}</Text>
                 <Text class="text-sm font-medium text-foreground">{r().jobName}</Text>
+                <If when={jobDeleted(r().jobName)}>
+                  <Text class="text-[11px] text-muted-foreground/60">(job deleted)</Text>
+                </If>
                 <Text class="text-xs text-muted-foreground font-mono tabular-nums">{`${r().size} · ${r().duration}`}</Text>
                 <If when={!!r().snapshot}>
                   <Text class="text-[11px] text-muted-foreground font-mono">{`snap ${r().snapshot}`}</Text>
@@ -1159,8 +1162,8 @@ function Editor() {
 
   const invalid = computed(() => {
     if (!name().trim() || !destPath().trim()) return true;
-    // engine lock: restic/zip always source local; rsync may pull over ssh
-    if (sourceType() === "ssh" && engine() === "rsync") {
+    // engine lock: restic always source local; rsync/zip may pull over ssh
+    if (sourceType() === "ssh" && (engine() === "rsync" || engine() === "zip")) {
       return !sourcePath().trim() || !sourceRemote();
     }
     return !sourcePath().trim();
@@ -1185,7 +1188,7 @@ function Editor() {
       name: name().trim(),
       engine: engine(),
       source:
-        engine() === "rsync" && sourceType() === "ssh"
+        (engine() === "rsync" || engine() === "zip") && sourceType() === "ssh"
           ? { type: "ssh", remote: sourceRemote(), path: sourcePath().trim() }
           : { type: "local", path: sourcePath().trim() },
       dest:
@@ -1269,12 +1272,12 @@ function Editor() {
               </Button>
             </View>
           </Field>
-          <Field label={engine() === "rsync" ? "Source type" : "Source type (rsync only · locked to local)"}>
+          <Field label={engine() === "rsync" || engine() === "zip" ? "Source type" : "Source type (restic only · locked to local)"}>
             <If
-              when={engine() === "rsync"}
+              when={engine() === "rsync" || engine() === "zip"}
               else={
                 <View class="flex-row items-center rounded-lg border border-border bg-muted/40 px-3 py-2">
-                  <Text class="text-sm text-muted-foreground">Local path · rsync only</Text>
+                  <Text class="text-sm text-muted-foreground">Local path · restic only</Text>
                 </View>
               }
             >
@@ -1286,12 +1289,12 @@ function Editor() {
               />
             </If>
           </Field>
-          <If when={engine() === "rsync" && sourceType() === "ssh"}>
+          <If when={(engine() === "rsync" || engine() === "zip") && sourceType() === "ssh"}>
             <Field label="Source remote">
               <Pick items={remoteItems()} value={sourceRemote()} onChange={(v) => sourceRemote.set(v)} label={remotes().find((r) => r.id === sourceRemote())?.alias ?? "pick a remote"} />
             </Field>
           </If>
-          <Field label={engine() === "rsync" && sourceType() === "ssh" ? "Path on source remote" : "Source path"}>
+          <Field label={(engine() === "rsync" || engine() === "zip") && sourceType() === "ssh" ? "Path on source remote" : "Source path"}>
             <Input
               value={sourcePath()}
               onChange={({ value }) => sourcePath.set(value)}
@@ -1706,6 +1709,12 @@ function Remotes() {
 // ---------------------------------------------------------------------------
 
 // src → dst for a history row's job (joined against the jobs list).
+// True when a history row's job no longer exists in the config.
+const jobDeleted = (jobName: string): boolean => {
+  if (!jobName) return false;
+  return !jobs().some((x) => x.name === jobName);
+};
+
 const shapeOf = (jobName: string): string => {
   const j = jobs().find((x) => x.name === jobName);
   if (!j) return "";
@@ -1720,6 +1729,9 @@ function HistoryRow(props: { run: () => Run }) {
         <StatusDot status={props.run().status === "running" ? "running" : props.run().status === "failed" ? "failed" : "ok"} />
         <Text class="shrink-0 text-xs text-muted-foreground font-mono tabular-nums">{props.run().when}</Text>
         <Text class="text-sm font-medium text-foreground">{props.run().jobName}</Text>
+        <If when={jobDeleted(props.run().jobName)}>
+          <Text class="text-[11px] text-muted-foreground/60">(job deleted)</Text>
+        </If>
         <EngineBadge engine={props.run().engine} />
         <If when={props.run().status === "running"}>
           <Text class="text-[11px] text-amber-600 dark:text-amber-400 font-mono">running…</Text>

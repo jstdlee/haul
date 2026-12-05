@@ -43,6 +43,10 @@ type Plan struct {
 	zipPassword string            // zip engine: resolved archive password (never in argv)
 	sshPass     string            // ssh password auth: passed to sshpass via SSHPASS env (never argv)
 	secrets     []string          // secret values used, for output redaction
+	// zip remote source (M3b):
+	srcRemote  *config.Remote // source remote (nil for local sources)
+	zipSrcPath string         // remote source path
+	RemoteNote string         // extra dry-run annotation for non-obvious steps
 }
 
 // Build creates the plan for a job. destRemote may be nil for local
@@ -148,7 +152,41 @@ func Build(job config.Job, destRemote *config.Remote, srcRemote *config.Remote, 
 
 	case "zip":
 		if job.Source.IsRemote() {
-			return nil, fmt.Errorf("engine zip requires a local source (remote source is only supported by rsync)")
+			// M3b (D's mechanism: "ssh zip then upload"): pack the
+			// archive on the REMOTE host (7z AES-256 or Info-ZIP zip
+			// fallback — the cipher is recorded honestly in history),
+			// pull it to the local temp dir, then upload via the normal
+			// transfer step. Two internal argv steps, both secrets
+			// redacted: pack password rides in the stdin script, ssh
+			// password rides in SSHPASS.
+			archive := filepath.Join(TmpToken, job.Name+".zip")
+			if ref := job.ZipPasswordRef; ref != "" {
+				pwd, err := secrets(strings.TrimPrefix(ref, "vault:"))
+				if err != nil {
+					return nil, fmt.Errorf("zip password: %w", err)
+				}
+				p.zipPassword = pwd
+				p.secrets = append(p.secrets, pwd)
+			} else {
+				return nil, fmt.Errorf("zip remote source: no zip_password_ref (the remote pack must be encrypted)")
+			}
+			// resolve the ssh wrapper (may add SSHPASS material) + note
+			if _, err := sshWrapper(srcRemote, secrets, p); err != nil {
+				return nil, err
+			}
+			p.srcRemote = srcRemote
+			p.zipSrcPath = job.Source.Path
+			p.Argv = append(p.Argv, []string{HaulSelf, "zip-remote-pack", archive, srcRemote.Name, job.Source.Path})
+			transfer, err := transferArgv(archive, job, destRemote, bandwidth, secrets, p)
+			if err != nil {
+				return nil, err
+			}
+			p.Argv = append(p.Argv, transfer)
+			p.TmpDir = TmpToken
+			p.Desc = fmt.Sprintf("zip %s@%s:%s → %s (pack on remote via ssh, upload via rsync)",
+				srcRemote.User, srcRemote.Host, job.Source.Path, destDescribe(job.Dest, destRemote))
+			p.RemoteNote = fmt.Sprintf("step 1 runs on %s: 7z AES-256 or zip fallback, pack password <redacted> (stdin script), archive pulled via rsync; cleanup via remote trap", srcRemote.Host)
+			break
 		}
 		// M2: pack is haul's own Go code — AES-256 when zip_password_ref is
 		// set (github.com/alexmullins/zip), fixing the M1 `zip -P` deviation.
@@ -314,7 +352,8 @@ type RunResult struct {
 	Duration  time.Duration
 	Bytes     int64
 	Snapshot  string
-	Err       error // nil when Exit == 0
+	ZipCipher string // zip engine: "aes256" | "zipcrypto" (remote-source pack)
+	Err       error  // nil when Exit == 0
 }
 
 // Run executes the argv lines sequentially, streaming combined output to
@@ -338,6 +377,23 @@ func (p *Plan) Run(logw io.Writer, secrets SecretFunc) (*RunResult, error) {
 		argv := line
 		if p.TmpDir != "" {
 			argv = replaceTmp(append([]string(nil), line...), tmpDir)
+		}
+		// internal haul step: remote zip pack + pull (M3b, see zipremote.go)
+		if argv[0] == HaulSelf && len(argv) > 4 && argv[1] == "zip-remote-pack" {
+			cipher, err := remoteZipPack(p, p.srcRemote, argv[4], argv[2], secrets, logw)
+			if err != nil {
+				res.Exit = 1
+				res.Err = fmt.Errorf("argv[%d] %v %v: %v (see log)", i, argv[0], argv[1], err)
+				res.Duration = time.Since(start)
+				fmt.Fprintln(logw, res.Err)
+				return res, nil
+			}
+			res.ZipCipher = cipher
+			if fi, err := os.Stat(strings.ReplaceAll(argv[2], TmpToken, tmpDir)); err == nil {
+				res.Bytes = fi.Size()
+			}
+			fmt.Fprintf(logw, "zip-remote-pack: packed on %s (%d bytes, cipher=%s)\n", argv[3], res.Bytes, cipher)
+			continue
 		}
 		// internal haul step: zip pack (Go AES-256 writer, see zip.go)
 		if argv[0] == HaulSelf && len(argv) > 3 && argv[1] == "zip-pack" {

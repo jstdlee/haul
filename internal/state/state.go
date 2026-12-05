@@ -26,6 +26,7 @@ type Entry struct {
 	DurationMS int64  `json:"duration_ms"`
 	Bytes      int64  `json:"bytes,omitempty"`
 	Snapshot   string `json:"snapshot,omitempty"`
+	ZipCipher  string `json:"zip_cipher,omitempty"`
 	Error      string `json:"error,omitempty"`
 	DryRun     bool   `json:"dry_run,omitempty"`
 	Trigger    string `json:"trigger,omitempty"` // "schedule" when fired by the daemon (M2)

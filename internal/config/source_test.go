@@ -170,7 +170,7 @@ func TestValidateRemoteSource(t *testing.T) {
 		t.Errorf("wrong error: %+v", res.Errors[0])
 	}
 	// restic + zip with remote source → engine error
-	for _, engine := range []string{"restic", "zip"} {
+	for _, engine := range []string{"restic"} {
 		cfg := basePullConfig(engine, sshSrc, Dest{Kind: "local", Path: "/out"})
 		res := cfg.Validate()
 		if res.OK {

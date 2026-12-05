@@ -117,20 +117,35 @@ func TestBuildPushPasswordAuth(t *testing.T) {
 func TestBuildRemoteSourceEngineGuards(t *testing.T) {
 	sshSrc := config.Source{Kind: "ssh", Remote: "nas", Path: "/p"}
 	src := &config.Remote{Name: "nas", Host: "h", Port: 22, User: "u", Key: "~/.ssh/k"}
-	for _, engine := range []string{"restic", "zip"} {
+	{
+		// restic still rejects remote sources
 		job := config.Job{
 			Name:   "x",
-			Engine: engine,
+			Engine: "restic",
 			Source: sshSrc,
 			Dest:   config.Dest{Kind: "local", Path: "/out"},
 			Cron:   "* * * * *",
 		}
 		_, err := Build(job, nil, src, "", pullSecrets)
 		if err == nil {
-			t.Fatalf("%s with remote source should fail", engine)
+			t.Fatalf("restic with remote source should fail")
 		}
 		if !strings.Contains(err.Error(), "requires a local source") {
-			t.Errorf("%s: wrong error: %v", engine, err)
+			t.Errorf("restic: wrong error: %v", err)
+		}
+	}
+	{
+		// zip requires zip_password_ref for a remote source (M3b: ssh zip then upload)
+		job := config.Job{
+			Name:   "x",
+			Engine: "zip",
+			Source: sshSrc,
+			Dest:   config.Dest{Kind: "local", Path: "/out"},
+			Cron:   "* * * * *",
+		}
+		_, err := Build(job, nil, src, "", pullSecrets)
+		if err == nil || !strings.Contains(err.Error(), "zip_password_ref") {
+			t.Errorf("zip remote source without password ref: wrong error: %v", err)
 		}
 	}
 	// both remote → error
