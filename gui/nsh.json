@@ -5,6 +5,7 @@
   "build": 1,
   "appearance": "light",
   "capabilities": {
+    "windows": true,
     "process": { "execute": ["haul", "/work/haul/bin/haul", "/usr/local/bin/haul", "/usr/bin/haul"], "env": ["HAUL_CONFIG", "HAUL_BIN"] }
   }
 }

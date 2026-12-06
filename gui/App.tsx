@@ -1,7 +1,11 @@
-// Haul — a restic + rsync backup schedule manager (NSH 0.7.2, single-file TSX app).
+// Haul — a restic + rsync backup schedule manager (NSH, single-file TSX app).
 // Not React: component bodies run once; signals are read inside bindings.
+// M5: the Stitch design ported 1:1 (left sidebar shell, hero dashboard,
+// table-first Jobs with detail panel, remote cards + editor modal, run log).
 
 import process from "process";
+import os from "os";
+import fs from "fs/promises";
 import {
   computed,
   effect,
@@ -21,19 +25,74 @@ import {
   Menu,
   MenuItem,
   MenuSeparator,
-  Progress,
   Select,
   Switch,
-  Tab,
-  Tabs,
   Toast,
   ToastManager,
   ToastStack,
 } from "nsh/base";
+import { Window } from "nsh/desktop";
 import type { JSX } from "nsh";
 import type { ToastEntry } from "nsh/base";
 
 // If and Each are globals; no import needed.
+
+// ---------------------------------------------------------------------------
+// Design tokens (SPEC-M5 — literal values, used everywhere)
+// ---------------------------------------------------------------------------
+
+const C = {
+  sidebar: "#14161c",
+  sidebarText: "#9ba1ac",
+  activeBg: "#24283a",
+  white: "#ffffff",
+  canvas: "#f7f7f4",
+  card: "#ffffff",
+  border: "#e5e5df",
+  text: "#191b22",
+  muted: "#6e7977",
+  eyebrow: "#8a938f",
+  primary: "#0f766e",
+  primaryHover: "#0b5f58",
+  healthy: "#15803d",
+  warning: "#b45309",
+  danger: "#b91c1c",
+  chipBg: "#f3f3fc",
+  chipBorder: "#ededf6",
+  sidebarLine: "#2a2e3a",
+  wordmarkText: "#f0f0f9",
+};
+
+const SHADOW = "0 1px 2px rgba(20,22,28,0.04)";
+const APP_VERSION = "v1.0.0";
+
+const cardStyle = {
+  backgroundColor: C.card,
+  borderColor: C.border,
+  borderWidth: 1,
+  borderRadius: 12,
+  boxShadow: SHADOW,
+};
+
+const inputStyle = {
+  backgroundColor: C.card,
+  borderColor: C.border,
+  borderWidth: 1,
+  borderRadius: 10,
+  paddingHorizontal: 12,
+  paddingVertical: 8,
+  fontSize: 13,
+  color: C.text,
+};
+
+const eyebrowStyle = {
+  fontSize: 11,
+  fontWeight: 600,
+  letterSpacing: 0.44, // 11px * 0.04em
+  color: C.eyebrow,
+};
+
+const mono = "font-mono";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -87,10 +146,13 @@ interface Run {
   jobId: string;
   jobName: string;
   engine: Engine;
+  ts: string;
   when: string;
   status: "ok" | "failed" | "running";
+  bytes: number;
   size: string;
   duration: string;
+  trigger: string; // "" = manual run, "schedule" = daemon (from the state entry)
   snapshot?: string;
   error?: string;
 }
@@ -145,6 +207,7 @@ interface CliRun {
   exit?: number;
   duration_ms?: number;
   bytes?: number;
+  trigger?: string;
   snapshot?: string;
   error?: string;
 }
@@ -332,10 +395,13 @@ const refreshAll = async (): Promise<void> => {
         r.engine === "restic" || r.engine === "rsync" || r.engine === "zip"
           ? (r.engine as Engine)
           : "restic",
+      ts: r.ts ?? "",
       when: hhmmOf(r.ts ?? ""),
       status: r.status === "failed" ? "failed" : r.status === "running" ? "running" : "ok",
+      bytes: typeof r.bytes === "number" && Number.isFinite(r.bytes) ? r.bytes : 0,
       size: humanBytes(r.bytes),
       duration: fmtDur(r.duration_ms ?? 0),
+      trigger: r.trigger ?? "",
       snapshot: r.snapshot || undefined,
       error: r.error || undefined,
     }));
@@ -359,9 +425,16 @@ const refreshAll = async (): Promise<void> => {
 const clock = signal(Date.now());
 const activeTab = signal("dashboard");
 const editing = signal<string | null>(null); // null | "new" | job id
-const jobFilter = signal("all");
-const historyJob = signal("all");
+const jobFilter = signal("all"); // all | ok | paused | failed
+const jobSearch = signal("");
+const selectedJob = signal<string | null>(null); // Jobs table row selection
+const detailTab = signal<"details" | "edit">("edit");
+// per-job pending edits in the Jobs detail panel, keyed by job id
+const detailEdits = signal<Record<string, { src: string; dst: string }>>({});
 const historyStatus = signal("all");
+const historySearch = signal("");
+const historyRange = signal("7d"); // 7d | 30d | all
+const historyPage = signal(0);
 const running = signal<{ id: string; runId: string; startedAt: number }[]>([]);
 const loaded = signal(false);
 const loadError = signal("");
@@ -385,29 +458,43 @@ const statusOf = (j: Job): JobStatus => {
   return j.health;
 };
 
+const statusColor = (s: JobStatus): string =>
+  s === "ok" ? C.healthy
+  : s === "failed" ? C.danger
+  : s === "paused" ? C.muted
+  : s === "running" ? C.warning
+  : C.eyebrow;
+
+const statusLabel = (s: JobStatus): string =>
+  s === "ok" ? "on schedule"
+  : s === "failed" ? "failed"
+  : s === "paused" ? "paused"
+  : s === "running" ? "running"
+  : "pending";
+
+const statusGlyph = (s: JobStatus): string =>
+  s === "ok" ? "✓"
+  : s === "failed" ? "✕"
+  : s === "paused" ? "‖"
+  : s === "running" ? "…"
+  : "·";
+
 const elapsedOf = (id: string): number => {
   const r = running().find((x) => x.id === id);
   return r ? Math.max(0, Math.floor((clock() - r.startedAt) / 1000)) : 0;
 };
 
-const fleetCounts = computed(() => {
-  const c: Record<JobStatus, number> = { ok: 0, running: 0, paused: 0, failed: 0, unknown: 0 };
-  for (const j of jobs()) c[statusOf(j)] += 1;
-  const parts: string[] = [];
-  if (c.ok) parts.push(`${c.ok} ok`);
-  if (c.running) parts.push(`${c.running} running`);
-  if (c.paused) parts.push(`${c.paused} paused`);
-  if (c.failed) parts.push(`${c.failed} failed`);
-  if (c.unknown) parts.push(`${c.unknown} pending`);
-  return parts.join(" · ") || "no jobs";
-});
+const withinDays = (ts: string, days: number): boolean => {
+  const t = Date.parse(ts);
+  if (!Number.isFinite(t)) return false;
+  return t >= clock() - days * 86400000;
+};
 
-const nextIn = computed(() => {
-  const mins = jobs()
-    .filter((j) => !j.paused && j.nextInMin != null)
-    .map((j) => j.nextInMin as number);
-  return mins.length ? Math.min(...mins) : null;
-});
+// Fleet tiles: Total jobs / Active / Paused / Failed in 7d.
+const fleetTotal = computed(() => jobs().length);
+const fleetActive = computed(() => jobs().filter((j) => !j.paused).length);
+const fleetPaused = computed(() => jobs().filter((j) => j.paused).length);
+const fleetFailed7d = computed(() => runs().filter((r) => r.status === "failed" && withinDays(r.ts, 7)).length);
 
 const upcoming = computed(() =>
   jobs()
@@ -416,27 +503,94 @@ const upcoming = computed(() =>
     .slice(0, 5),
 );
 
+// The hero card backs the soonest scheduled job.
+const heroJob = computed(() => upcoming()[0] ?? null);
+
+// Dashboard schedule table + Jobs table both honour search + status filter.
+const matchesQuery = (j: Job, q: string): boolean => {
+  if (!q) return true;
+  const hay = `${j.name} ${sourceLabel(j, remotes())} ${destLabel(j, remotes())} ${j.cron}`.toLowerCase();
+  return hay.includes(q);
+};
+
 const filteredJobs = computed(() => {
+  const q = jobSearch().trim().toLowerCase();
   const f = jobFilter();
-  if (f === "all") return jobs();
-  if (f === "problems") return jobs().filter((j) => statusOf(j) === "failed");
-  return jobs().filter((j) => j.engine === f);
+  return jobs().filter((j) => {
+    if (f === "ok" && statusOf(j) !== "ok") return false;
+    if (f === "paused" && !j.paused) return false;
+    if (f === "failed" && statusOf(j) !== "failed") return false;
+    return matchesQuery(j, q);
+  });
 });
 
-const historyItems = computed(() => [
-  { value: "all", title: "All jobs" },
-  ...jobs().map((j) => ({ value: j.id, title: j.name })),
-]);
+// True when a history row's job no longer exists in the config.
+const jobDeleted = (jobName: string): boolean => {
+  if (!jobName) return false;
+  return !jobs().some((x) => x.name === jobName);
+};
 
-const filteredRuns = computed(() =>
-  runs().filter(
-    (r) =>
-      (historyJob() === "all" || r.jobId === historyJob()) &&
-      (historyStatus() === "all" || r.status === historyStatus()),
-  ),
+const shapeOf = (jobName: string): string => {
+  const j = jobs().find((x) => x.name === jobName);
+  if (!j) return "";
+  return `${sourceLabel(j, remotes())} → ${destLabel(j, remotes())}`;
+};
+
+const HISTORY_RANGES = [
+  { value: "7d", title: "Last 7 days" },
+  { value: "30d", title: "Last 30 days" },
+  { value: "all", title: "All time" },
+];
+
+const RUN_STATUS_ITEMS = [
+  { value: "all", title: "All results" },
+  { value: "ok", title: "ok" },
+  { value: "failed", title: "failed" },
+  { value: "running", title: "running" },
+];
+
+const JOB_STATUS_ITEMS = [
+  { value: "all", title: "All statuses" },
+  { value: "ok", title: "On schedule" },
+  { value: "paused", title: "Paused" },
+  { value: "failed", title: "Failed" },
+];
+
+const filteredRuns = computed(() => {
+  const q = historySearch().trim().toLowerCase();
+  const days = historyRange() === "7d" ? 7 : historyRange() === "30d" ? 30 : null;
+  return runs().filter((r) => {
+    if (historyStatus() !== "all" && r.status !== historyStatus()) return false;
+    if (days != null && r.ts && !withinDays(r.ts, days)) return false;
+    if (q) {
+      const hay = `${r.jobName} ${shapeOf(r.jobName)} ${r.trigger} ${r.error ?? ""} ${r.ts}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+});
+
+const PAGE_SIZE = 15;
+const histPages = computed(() => Math.max(1, Math.ceil(filteredRuns().length / PAGE_SIZE)));
+const histPageNow = computed(() => Math.min(historyPage(), histPages() - 1));
+const pagedRuns = computed(() =>
+  filteredRuns().slice(histPageNow() * PAGE_SIZE, (histPageNow() + 1) * PAGE_SIZE),
 );
 
-const failedRuns = computed(() => runs().filter((r) => r.status === "failed"));
+const runSummary = computed(() => {
+  const all = runs();
+  let bytes = 0;
+  let ok = 0;
+  let failed = 0;
+  for (const r of all) {
+    bytes += r.bytes;
+    if (r.status === "ok") ok += 1;
+    if (r.status === "failed") failed += 1;
+  }
+  // humanBytes is declared below this computed and NSH computeds evaluate
+  // once eagerly at creation — guard the empty case so no TDZ hit occurs.
+  return { total: all.length, ok, failed, volume: all.length ? humanBytes(bytes) : "0 B" };
+});
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
@@ -460,6 +614,21 @@ const wallClock = (minsFromNow: number): string => hhmm(clock() + minsFromNow * 
 const hhmmOf = (ts: string): string => {
   const t = Date.parse(ts);
   return Number.isFinite(t) ? hhmm(t) : ts;
+};
+
+// "Today, 02:59" / "Yesterday, 04:02" / "2d ago, 03:15"
+const humanWhen = (ts: string): string => {
+  const t = Date.parse(ts);
+  if (!Number.isFinite(t)) return ts;
+  const now = new Date(clock());
+  const d = new Date(t);
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const day = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diff = Math.round((today - day) / 86400000);
+  const hm = hhmm(t);
+  if (diff === 0) return `Today, ${hm}`;
+  if (diff === 1) return `Yesterday, ${hm}`;
+  return `${diff}d ago, ${hm}`;
 };
 
 // Relative time bound to the clock signal: "just now" / "5m ago" / "2h ago" / "3d ago".
@@ -504,20 +673,16 @@ const toInt = (s: string, fallback: number): number => {
 
 const destLabel = (j: Job, rs: Remote[]): string => {
   const dest = j.dest;
-  if (dest.type === "ssh") {
-    const alias = rs.find((r) => r.id === dest.remote)?.alias ?? "?";
-    return `${alias}:${dest.path}`;
-  }
-  return dest.path;
+  if (dest.type === "ssh") return `${remoteAliasById(rs, dest.remote)}:${dest.path}`;
+  return `local:${dest.path}`;
 };
+
+const remoteAliasById = (rs: Remote[], id: string): string => rs.find((r) => r.id === id)?.alias ?? "?";
 
 const sourceLabel = (j: Job, rs: Remote[]): string => {
   const src = j.source;
-  if (src.type === "ssh") {
-    const alias = rs.find((r) => r.id === src.remote)?.alias ?? "?";
-    return `${alias}:${src.path}`;
-  }
-  return src.path;
+  if (src.type === "ssh") return `${remoteAliasById(rs, src.remote)}:${src.path}`;
+  return `local:${src.path}`;
 };
 
 const CRON_RE = /^(\S+\s+){4}\S+$/;
@@ -531,32 +696,10 @@ const PRESETS = [
   { key: "custom", label: "Custom cron", chip: "", cron: "" },
 ];
 
-const FILTERS = [
-  { key: "all", label: "All", mono: false },
-  { key: "restic", label: "restic", mono: true },
-  { key: "rsync", label: "rsync", mono: true },
-  { key: "problems", label: "Problems", mono: false },
-];
-
-const RUN_STATUSES = [
-  { key: "all", label: "All", mono: false },
-  { key: "ok", label: "ok", mono: true },
-  { key: "failed", label: "failed", mono: true },
-  { key: "running", label: "running", mono: true },
-];
-
-const DEST_TYPES = [
-  { value: "local", title: "Local path" },
-  { value: "ssh", title: "SSH remote" },
-];
-
-// Source types: ssh (pull) is selectable for engine = rsync or zip (zip packs on the remote, then uploads).
-const SOURCE_TYPES = [
-  { value: "local", title: "Local path" },
-  { value: "ssh", title: "SSH remote (pull)" },
-];
-
-const INPUT = "rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground";
+const cronHuman = (cron: string): string => {
+  const p = PRESETS.find((x) => x.key !== "custom" && x.cron === cron);
+  return p ? p.label : "custom cron";
+};
 
 // ---------------------------------------------------------------------------
 // Actions (real, via the haul CLI)
@@ -570,7 +713,19 @@ const startRun = async (jobId: string) => {
   const startedAt = Date.now();
   running.update((rs) => [...rs, { id: jobId, runId, startedAt }]);
   runs.update((rs) => [
-    { id: runId, jobId, jobName: job.name, engine: job.engine, when: hhmm(startedAt), status: "running", size: "—", duration: "—" },
+    {
+      id: runId,
+      jobId,
+      jobName: job.name,
+      engine: job.engine,
+      ts: new Date(startedAt).toISOString(),
+      when: hhmm(startedAt),
+      status: "running",
+      bytes: 0,
+      size: "—",
+      duration: "—",
+      trigger: "",
+    },
     ...rs,
   ]);
   const res = await haulRun(["run", job.name, "--json"], 600000);
@@ -580,8 +735,7 @@ const startRun = async (jobId: string) => {
   if (res.code === 0) {
     toast(`${job.name} finished ok · ${dur}`);
   } else {
-    const errLine =
-      firstLine(res.stderr) || firstLine(res.stdout) || `exit ${res.code}`;
+    const errLine = firstLine(res.stderr) || firstLine(res.stdout) || `exit ${res.code}`;
     toast(`${job.name} failed · ${errLine}`);
   }
 };
@@ -636,6 +790,7 @@ const deleteJob = async (id: string) => {
     return;
   }
   await refreshAll();
+  if (selectedJob() === id) selectedJob.set(null);
   toast(`Deleted ${j.name}`);
 };
 
@@ -699,6 +854,72 @@ const confirmDeleteRemote = async (id: string) => {
 const openNewJob = () => {
   editing.set("new");
   activeTab.set("jobs");
+};
+
+// Parse a detail-panel path field into a source/dest value. A leading
+// `<alias>:` that names a known remote means SSH; anything else is local.
+const parsePathField = (
+  raw: string,
+): { type: "local"; path: string } | { type: "ssh"; remote: string; path: string } | null => {
+  const s = raw.trim();
+  if (!s) return null;
+  const m = /^([^:/\s]+):(.*)$/.exec(s);
+  if (m && remotes().some((r) => r.id === m[1])) return { type: "ssh", remote: m[1], path: m[2] };
+  return { type: "local", path: s };
+};
+
+// Save the Jobs detail panel's edited Source/Destination via the CLI.
+const saveDetailPaths = async (j: Job) => {
+  const e = detailEdits()[j.id];
+  const srcRaw = e?.src ?? sourceLabel(j, remotes());
+  const dstRaw = e?.dst ?? destLabel(j, remotes());
+  const src = parsePathField(srcRaw);
+  const dst = parsePathField(dstRaw);
+  if (!src || !dst) {
+    toast("Source and destination are required");
+    return;
+  }
+  if (j.engine === "restic" && src.type === "ssh") {
+    toast("restic jobs back up local paths only");
+    return;
+  }
+  const updated: Job = { ...j, source: src, dest: dst };
+  const res = await haulRun(["jobs", "set", j.id, "--toml", jobToml(updated)]);
+  if (res.code !== 0) {
+    toast(firstLine(res.stderr) || `save failed · exit ${res.code}`);
+    return;
+  }
+  detailEdits.update((m) => {
+    const next = { ...m };
+    delete next[j.id];
+    return next;
+  });
+  await refreshAll();
+  detailTab.set("details");
+  toast(`${j.name} saved`);
+};
+
+// Export the filtered run log as JSON to the user's home directory.
+const exportHistory = async () => {
+  const data = filteredRuns().map((r) => ({
+    ts: r.ts,
+    job: r.jobId,
+    engine: r.engine,
+    status: r.status,
+    bytes: r.bytes,
+    size: r.size,
+    duration: r.duration,
+    trigger: r.trigger === "schedule" ? "schedule" : "manual",
+    snapshot: r.snapshot ?? "",
+    error: r.error ?? "",
+  }));
+  const path = `${os.homedir()}/haul-history-export.json`;
+  try {
+    await fs.writeFile(path, `${JSON.stringify(data, null, 2)}\n`);
+    toast(`Exported ${data.length} runs to ${path}`);
+  } catch (err) {
+    toast(`Export failed · ${(err as Error)?.message ?? String(err)}`);
+  }
 };
 
 // Runs the CLI with a secret fed on stdin (`--password-stdin` style):
@@ -798,87 +1019,244 @@ function Toaster() {
 }
 
 // ---------------------------------------------------------------------------
-// Small shared components
+// Small shared components (design tokens)
 // ---------------------------------------------------------------------------
 
-const DOT: Record<JobStatus, string> = {
-  ok: "bg-emerald-500 dark:bg-emerald-400",
-  running: "bg-amber-500 dark:bg-amber-400",
-  failed: "bg-red-500 dark:bg-red-400",
-  paused: "bg-zinc-400 dark:bg-zinc-500",
-  unknown: "bg-zinc-300 dark:bg-zinc-600",
-};
-
-function StatusDot(props: { status: JobStatus }) {
-  return <View class={`size-2.5 shrink-0 rounded-full ${DOT[props.status]}`} />;
+function StatusDot(props: { status: JobStatus; size?: number }) {
+  const size = props.size ?? 10;
+  return (
+    <View
+      class="shrink-0 rounded-full"
+      style={{ width: size, height: size, backgroundColor: statusColor(props.status) }}
+    />
+  );
 }
 
-function EngineBadge(props: { engine: Engine }) {
+// Status pill: icon glyph + label + colour (healthy / warning / danger / muted).
+function StatusPill(props: { status: JobStatus }) {
+  const c = statusColor(props.status);
   return (
-    <View class="rounded-md border border-border px-1.5 py-0.5">
-      <Text class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground font-mono">{props.engine}</Text>
+    <View
+      class="flex-row shrink-0 items-center gap-1 rounded-full"
+      style={{ paddingHorizontal: 10, paddingVertical: 2, backgroundColor: `${c}1a` }}
+    >
+      <Text style={{ fontSize: 11, color: c }}>{statusGlyph(props.status)}</Text>
+      <Text style={{ fontSize: 12, fontWeight: 500, color: c }}>{statusLabel(props.status)}</Text>
     </View>
   );
 }
 
-function ScheduleChip(props: { chip: string }) {
+function EngineChip(props: { engine: Engine }) {
   return (
-    <View class="max-w-full rounded-md border border-border bg-muted/60 px-1.5 py-0.5">
-      <Text class="text-[11px] text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-        {props.chip}
+    <View
+      class="shrink-0 rounded-lg"
+      style={{
+        backgroundColor: C.canvas,
+        borderColor: C.border,
+        borderWidth: 1,
+        paddingHorizontal: 8,
+        paddingVertical: 1,
+      }}
+    >
+      <Text class={mono} style={{ fontSize: 10, fontWeight: 600, letterSpacing: 0.4, color: C.muted, textTransform: "uppercase" }}>
+        {props.engine}
       </Text>
     </View>
   );
 }
 
-function FilterChip(props: { label: string; selected: boolean; mono?: boolean; onSelect: () => void }) {
+function Chip(props: { text: string; mono?: boolean; color?: string; bg?: string; border?: string }) {
+  return (
+    <View
+      class="shrink-0 rounded-lg"
+      style={{
+        backgroundColor: props.bg ?? C.chipBg,
+        borderColor: props.border ?? C.chipBorder,
+        borderWidth: 1,
+        paddingHorizontal: 8,
+        paddingVertical: 1,
+      }}
+    >
+      <Text
+        class={props.mono ? mono : ""}
+        style={{ fontSize: 11, color: props.color ?? C.muted, numberOfLines: 1 }}
+      >
+        {props.text}
+      </Text>
+    </View>
+  );
+}
+
+// Last-check chips from a `remotes check` summary string ("ping ok · tcp ssh ok · …").
+function CheckChips(props: { summary: string }) {
+  const tokens = props.summary.split(" · ").filter(Boolean);
+  return (
+    <View class="flex-row flex-wrap items-center gap-1.5">
+      <Each of={tokens} key={(t: string, i: number) => `${props.summary}-${i}`}>
+        {(t) => {
+          const ok = !/fail|unreachable/i.test(t());
+          const c = ok ? C.healthy : C.danger;
+          return (
+            <View
+              class="flex-row items-center gap-1 rounded-lg"
+              style={{
+                backgroundColor: `${c}14`,
+                borderColor: `${c}33`,
+                borderWidth: 1,
+                paddingHorizontal: 8,
+                paddingVertical: 2,
+              }}
+            >
+              <Text style={{ fontSize: 10, color: c }}>{ok ? "✓" : "✕"}</Text>
+              <Text class={mono} style={{ fontSize: 11, color: c }}>{t()}</Text>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
+// Table cell text (mono for machine strings by default).
+function Cell(props: { text: string; color?: string; weight?: number; size?: number; align?: "left" | "right"; lines?: number; mono?: boolean }) {
+  return (
+    <Text
+      class={props.mono === false ? "" : mono}
+      style={{
+        fontSize: props.size ?? 12,
+        fontWeight: props.weight ?? 400,
+        color: props.color ?? C.muted,
+        textAlign: props.align ?? "left",
+        numberOfLines: props.lines ?? 1,
+      }}
+    >
+      {props.text}
+    </Text>
+  );
+}
+
+function Eyebrow(props: { text: string }) {
+  return <Text style={eyebrowStyle}>{props.text}</Text>;
+}
+
+function ButtonPrimary(props: { label: string; onPress: () => void; disabled?: boolean; accessibilityLabel?: string }) {
   return (
     <Button
-      selected={props.selected}
-      onPress={props.onSelect}
-      class="rounded-full border border-border px-3 py-1.5 selected:border-primary/60 selected:bg-primary/10"
+      onPress={props.onPress}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      class="rounded-[10px] active:opacity-90 disabled:opacity-40"
+      style={{ backgroundColor: C.primary, borderRadius: 10, paddingHorizontal: 16, paddingVertical: 8 }}
     >
-      <Text class={`text-xs ${props.mono ? "font-mono " : ""}${props.selected ? "text-primary" : "text-muted-foreground"}`}>
-        {props.label}
-      </Text>
+      <Text style={{ fontSize: 12, fontWeight: 500, color: C.white }}>{props.label}</Text>
     </Button>
   );
 }
 
-function StatCard(props: { label: string; children?: JSX.Element }) {
+function ButtonOutline(props: { label: string; onPress: () => void; disabled?: boolean; accessibilityLabel?: string; color?: string }) {
   return (
-    <View class="min-w-[140px] flex-1 gap-0.5 rounded-lg border border-border bg-card px-3 py-2">
-      <Text class="text-[11px] uppercase tracking-wide text-muted-foreground">{props.label}</Text>
+    <Button
+      onPress={props.onPress}
+      disabled={props.disabled}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      class="rounded-[10px] active:bg-[#f7f7f4] disabled:opacity-40"
+      style={{
+        backgroundColor: C.card,
+        borderColor: C.border,
+        borderWidth: 1,
+        borderRadius: 10,
+        paddingHorizontal: 14,
+        paddingVertical: 8,
+      }}
+    >
+      <Text style={{ fontSize: 12, fontWeight: 500, color: props.color ?? C.text }}>{props.label}</Text>
+    </Button>
+  );
+}
+
+function SectionCard(props: { title?: string; children?: JSX.Element }) {
+  return (
+    <View class="overflow-hidden" style={cardStyle}>
+      <If when={!!props.title}>
+        <View
+          style={{
+            paddingHorizontal: 24,
+            paddingTop: 18,
+            paddingBottom: 14,
+            borderBottomWidth: 1,
+            borderBottomColor: C.border,
+          }}
+        >
+          <Text style={{ fontSize: 18, fontWeight: 600, color: C.text }}>{props.title}</Text>
+        </View>
+      </If>
       {props.children}
     </View>
   );
 }
 
-function Card(props: { title: string; children?: JSX.Element }) {
+function TableHeader(props: { cols: { label: string; width?: number; flex?: number; minWidth?: number; align?: "left" | "right" }[] }) {
   return (
-    <View class="gap-3 rounded-xl border border-border bg-card p-4">
-      <Text class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{props.title}</Text>
-      {props.children}
+    <View
+      class="flex-row items-center"
+      style={{ paddingHorizontal: 20, paddingVertical: 10, backgroundColor: C.canvas, borderBottomWidth: 1, borderBottomColor: C.border }}
+    >
+      <Each of={props.cols} key={(c, i: number) => `${props.cols}-${i}`}>
+        {(c) => (
+          <View style={{ width: c().width, flex: c().flex, minWidth: 0, paddingRight: 8 }}>
+            <Text style={{ ...eyebrowStyle, textAlign: c().align ?? "left", textTransform: "uppercase", numberOfLines: 1 }}>
+              {c().label}
+            </Text>
+          </View>
+        )}
+      </Each>
     </View>
   );
 }
 
-function Field(props: { label: string; children?: JSX.Element }) {
+function Page(props: { title: string; children?: JSX.Element; controls?: JSX.Element }) {
   return (
-    <View class="gap-1.5">
-      <Text class="text-xs font-medium text-muted-foreground">{props.label}</Text>
-      {props.children}
+    <View class="flex-1">
+      <View
+        class="flex-row flex-wrap items-center justify-between gap-3"
+        style={{ paddingHorizontal: 24, paddingTop: 16, paddingBottom: 12 }}
+      >
+        <Text style={{ fontSize: 18, fontWeight: 600, color: C.text }}>{props.title}</Text>
+        <View class="flex-row flex-wrap items-center gap-2">{props.controls}</View>
+      </View>
+      <Scroll class="flex-1">
+        <View style={{ paddingHorizontal: 24, paddingTop: 4, paddingBottom: 24, gap: 20, maxWidth: 1200, width: "100%" }}>
+          {props.children}
+        </View>
+      </Scroll>
     </View>
+  );
+}
+
+function SearchBox(props: { value: string; onChange: (v: string) => void; placeholder: string; label: string }) {
+  return (
+    <Input
+      value={props.value}
+      onChange={({ value }) => props.onChange(value)}
+      placeholder={props.placeholder}
+      accessibilityLabel={props.label}
+      autoCorrect={false}
+      autoCapitalize="none"
+      style={{ ...inputStyle, width: 220 }}
+    />
   );
 }
 
 function SelectTrigger(props: { label: string }) {
   return (
-    <Button class="h-9 min-w-40 max-w-full flex-row items-center justify-between gap-2 rounded-lg border border-input bg-background px-3 hover:bg-accent active:bg-accent">
-      <Text class="min-w-0 flex-1 text-left text-sm text-foreground" style={{ numberOfLines: 1 }}>
+    <Button
+      class="h-9 min-w-36 max-w-full flex-row items-center justify-between gap-2 rounded-[10px] active:bg-[#f7f7f4]"
+      style={{ backgroundColor: C.card, borderColor: C.border, borderWidth: 1, borderRadius: 10, paddingHorizontal: 12 }}
+    >
+      <Text class="min-w-0 flex-1 text-left" style={{ fontSize: 12, color: C.text, numberOfLines: 1 }}>
         {props.label}
       </Text>
-      <Text class="shrink-0 text-xs text-muted-foreground">▾</Text>
+      <Text class="shrink-0" style={{ fontSize: 10, color: C.muted }}>▾</Text>
     </Button>
   );
 }
@@ -916,7 +1294,7 @@ function SwitchRow(props: { label: string; checked: boolean; onChange: (v: boole
       trackClass="w-10 rounded-full bg-muted p-0.5 transition-colors checked:bg-primary"
       thumbClass="size-4 rounded-full bg-background shadow-sm transition-transform checked:translate-x-5"
     >
-      <Text class="text-sm text-foreground font-mono">{props.label}</Text>
+      <Text class="font-mono" style={{ fontSize: 13, color: C.text }}>{props.label}</Text>
     </Switch>
   );
 }
@@ -933,132 +1311,303 @@ function MenuRow(props: { label: string; danger?: boolean; disabled?: boolean; o
   );
 }
 
-// ---------------------------------------------------------------------------
-// Dashboard
-// ---------------------------------------------------------------------------
-
-function Dashboard() {
+function Field(props: { label: string; children?: JSX.Element }) {
   return (
-    <Scroll class="flex-1">
-      <View class="gap-4 p-4">
-        <View class="flex-row flex-wrap items-center justify-end gap-3">
-          <Button onPress={openNewJob} class="rounded-lg bg-primary px-4 py-2.5 active:bg-primary/90">
-            <Text class="text-sm font-medium text-primary-foreground">New backup job</Text>
-          </Button>
-        </View>
+    <View style={{ gap: 6 }}>
+      <Text style={{ fontSize: 12, fontWeight: 500, color: C.muted }}>{props.label}</Text>
+      {props.children}
+    </View>
+  );
+}
 
-        <View class="flex-row flex-wrap gap-2">
-          <StatCard label="jobs">
-            <Text class="text-lg text-foreground font-mono tabular-nums">{`${jobs().length} jobs`}</Text>
-          </StatCard>
-          <StatCard label="fleet">
-            <Text class="text-sm text-foreground font-mono tabular-nums">{fleetCounts()}</Text>
-          </StatCard>
-          <StatCard label="next run">
-            <Text class="text-lg text-foreground font-mono tabular-nums">
-              {nextIn() === null ? "none scheduled" : `in ${rel(nextIn() as number)}`}
-            </Text>
-          </StatCard>
-        </View>
-
-        <If when={failedRuns().length > 0}>
-          <Card title="Problems">
-            <Each of={failedRuns().slice(0, 3)} key={(r) => r.id}>
-              {(r) => (
-                <View
-                  onPress={() => {
-                    historyJob.set(r().jobId);
-                    historyStatus.set("failed");
-                    activeTab.set("history");
-                  }}
-                  role="button"
-                  class="rounded-lg active:bg-muted/40"
-                >
-                  <View class="flex-row flex-wrap items-center gap-2 py-1.5">
-                    <StatusDot status="failed" />
-                    <Text class="shrink-0 text-xs text-muted-foreground font-mono tabular-nums">{r().when}</Text>
-                    <Text class="text-sm font-medium text-foreground">{r().jobName}</Text>
-                    <Text class="text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-                      {shapeOf(r().jobName)}
-                    </Text>
-                  </View>
-                  <If when={!!r().error}>
-                    <Text class="text-xs text-destructive font-mono" style={{ numberOfLines: 1 }}>
-                      {r().error}
-                    </Text>
-                  </If>
-                </View>
-              )}
-            </Each>
-          </Card>
-        </If>
-
-        <Card title="Next runs">
-          <Each of={upcoming()} key={(j) => j.id}>
-            {(j) => (
-              <View class="flex-row flex-wrap items-center gap-2 border-b border-border py-2">
-                <Text class="shrink-0 text-xs text-foreground font-mono tabular-nums">{wallClock(j().nextInMin ?? 0)}</Text>
-                <Text class="shrink-0 text-[11px] text-muted-foreground font-mono tabular-nums">{`in ${rel(j().nextInMin ?? 0)}`}</Text>
-                <Text class="text-sm font-medium text-foreground">{j().name}</Text>
-                <EngineBadge engine={j().engine} />
-                <If when={j().skipNext}>
-                  <Text class="text-[10px] uppercase tracking-wide text-muted-foreground font-mono">skipping next</Text>
-                </If>
-                <Text class="min-w-0 flex-1 text-right text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-                  {destLabel(j(), remotes())}
-                </Text>
-                <View class="ml-auto flex-row shrink-0 items-center gap-1.5">
-                  <Button
-                    onPress={() => startRun(j().id)}
-                    disabled={statusOf(j()) === "running"}
-                    accessibilityLabel={`Run now ${j().name}`}
-                    class="h-7 rounded-md border border-border px-2 active:bg-muted disabled:opacity-40"
-                  >
-                    <Text class="text-[11px] text-foreground">Run now</Text>
-                  </Button>
-                  <Button
-                    onPress={() => toggleSkipNext(j().id)}
-                    accessibilityLabel={j().skipNext ? `Cancel skip for ${j().name}` : `Skip next run of ${j().name}`}
-                    class="h-7 rounded-md border border-border px-2 active:bg-muted"
-                  >
-                    <Text class={`text-[11px] ${j().skipNext ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}`}>
-                      {j().skipNext ? "Cancel skip" : "Skip next"}
-                    </Text>
-                  </Button>
-                </View>
-              </View>
-            )}
-          </Each>
-          <If when={upcoming().length === 0}>
-            <Text class="py-2 text-sm text-muted-foreground">Nothing scheduled — every job is paused.</Text>
-          </If>
-        </Card>
-
-        <Card title="Recent activity">
-          <Each of={runs().slice(0, 6)} key={(r) => r.id}>
-            {(r) => (
-              <View class="flex-row flex-wrap items-center gap-2 border-b border-border py-2">
-                <StatusDot status={r().status === "running" ? "running" : r().status === "failed" ? "failed" : "ok"} />
-                <Text class="shrink-0 text-xs text-muted-foreground font-mono tabular-nums">{r().when}</Text>
-                <Text class="text-sm font-medium text-foreground">{r().jobName}</Text>
-                <If when={jobDeleted(r().jobName)}>
-                  <Text class="text-[11px] text-muted-foreground/60">(job deleted)</Text>
-                </If>
-                <Text class="text-xs text-muted-foreground font-mono tabular-nums">{`${r().size} · ${r().duration}`}</Text>
-                <If when={!!r().snapshot}>
-                  <Text class="text-[11px] text-muted-foreground font-mono">{`snap ${r().snapshot}`}</Text>
-                </If>
-              </View>
-            )}
-          </Each>
-        </Card>
-      </View>
-    </Scroll>
+// Full-page job editor cards (shared Card look for the editor form).
+function Card(props: { title: string; children?: JSX.Element }) {
+  return (
+    <View style={{ ...cardStyle, padding: 16, gap: 12 }}>
+      <Text style={{ ...eyebrowStyle, textTransform: "uppercase" }}>{props.title}</Text>
+      {props.children}
+    </View>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Jobs
+// Screen 1 — App shell (left sidebar)
+// ---------------------------------------------------------------------------
+
+const NAV = [
+  { key: "dashboard", label: "Dashboard", glyph: "▦" },
+  { key: "jobs", label: "Jobs", glyph: "▤" },
+  { key: "remotes", label: "Remotes", glyph: "⇧" },
+  { key: "history", label: "History", glyph: "↺" },
+];
+
+function Sidebar() {
+  return (
+    <View class="shrink-0" style={{ width: 220, backgroundColor: C.sidebar, paddingHorizontal: 16, paddingVertical: 20, gap: 24 }}>
+      <View style={{ gap: 24 }}>
+        <View class="flex-row items-center gap-2.5" style={{ paddingHorizontal: 4 }}>
+          <View
+            class="items-center justify-center rounded-xl"
+            style={{ width: 28, height: 28, borderRadius: 12, backgroundColor: C.primary }}
+          >
+            <Text style={{ fontSize: 14, color: C.white }}>▣</Text>
+          </View>
+          <Text style={{ fontSize: 18, fontWeight: 600, letterSpacing: -0.2, color: C.wordmarkText }}>Haul</Text>
+        </View>
+        <View style={{ gap: 4 }}>
+          <Each of={NAV} key={(n) => n.key}>
+            {(n) => {
+              // NSH component bodies run once: the active state must stay a signal
+              // read inside bindings (computed), otherwise the highlight freezes.
+              const isActive = computed(() => activeTab() === n().key);
+              return (
+                <Button
+                  onPress={() => activeTab.set(n().key)}
+                  accessibilityLabel={n().label}
+                  class="flex-row items-center gap-2.5 rounded-xl px-3 py-2"
+                  style={isActive() ? { backgroundColor: C.activeBg, borderRadius: 12 } : { borderRadius: 12 }}
+                >
+                  <View style={{ width: 4, height: 16, borderRadius: 2, backgroundColor: isActive() ? C.primary : "transparent" }} />
+                  <Text style={{ fontSize: 13, color: isActive() ? C.white : C.sidebarText }}>{n().glyph}</Text>
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: isActive() ? 600 : 400,
+                      color: isActive() ? C.white : C.sidebarText,
+                    }}
+                  >
+                    {n().label}
+                  </Text>
+                </Button>
+              );
+            }}
+          </Each>
+        </View>
+      </View>
+      <View style={{ marginTop: "auto", borderTopWidth: 1, borderTopColor: C.sidebarLine, paddingTop: 12, gap: 4, paddingHorizontal: 4 }}>
+        <View class="flex-row items-center gap-2">
+          <View class="shrink-0 rounded-full" style={{ width: 8, height: 8, backgroundColor: C.healthy }} />
+          <Text style={{ fontSize: 12, color: C.sidebarText }}>daemon running · 30s tick</Text>
+        </View>
+        <Text class={mono} style={{ fontSize: 11, color: C.sidebarText, paddingLeft: 16 }}>{APP_VERSION}</Text>
+      </View>
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Screen 2 — Dashboard
+// ---------------------------------------------------------------------------
+
+function HeroCard() {
+  return (
+    <View style={{ ...cardStyle, padding: 24 }}>
+      <If
+        when={!!heroJob()}
+        else={
+          <View style={{ gap: 4 }}>
+            <Eyebrow text="NEXT BACKUP" />
+            <Text style={{ fontSize: 18, fontWeight: 600, color: C.text }}>Nothing scheduled</Text>
+            <Text style={{ fontSize: 13, color: C.muted }}>
+              Every job is paused or has no next fire — resume one from Jobs.
+            </Text>
+          </View>
+        }
+      >
+        <View class="flex-row flex-wrap items-center justify-between gap-4">
+          <View class="flex-row flex-wrap items-center gap-6">
+            <View style={{ gap: 2, paddingRight: 24, borderRightWidth: 1, borderRightColor: C.border }}>
+              <Eyebrow text="NEXT BACKUP" />
+              <Text class={mono} style={{ fontSize: 28, fontWeight: 600, letterSpacing: -0.5, color: C.text }}>
+                {`in ${rel(heroJob() ? (heroJob() as Job).nextInMin ?? 0 : 0)}`}
+              </Text>
+              <Text class={mono} style={{ fontSize: 12, color: C.muted }}>
+                {wallClock(heroJob() ? (heroJob() as Job).nextInMin ?? 0 : 0)}
+              </Text>
+            </View>
+            <If when={!!heroJob()}>
+              <View style={{ gap: 6, minWidth: 0, flex: 1 }}>
+                <View class="flex-row flex-wrap items-center gap-2.5">
+                  <Text style={{ fontSize: 18, fontWeight: 600, color: C.text }}>{(heroJob() as Job).name}</Text>
+                  <EngineChip engine={(heroJob() as Job).engine} />
+                  <StatusPill status={statusOf(heroJob() as Job)} />
+                  <If when={(heroJob() as Job).skipNext}>
+                    <Chip text="skipping next" color={C.warning} bg="#b4530914" border="#b4530933" />
+                  </If>
+                </View>
+                <Cell
+                  text={`${sourceLabel(heroJob() as Job, remotes())} → ${destLabel(heroJob() as Job, remotes())}`}
+                  size={13}
+                />
+              </View>
+            </If>
+          </View>
+          <If when={!!heroJob()}>
+            <View class="flex-row shrink-0 items-center gap-2">
+              <ButtonPrimary
+                label="Run now"
+                disabled={statusOf(heroJob() as Job) === "running"}
+                accessibilityLabel={`Run now ${(heroJob() as Job).name}`}
+                onPress={() => startRun((heroJob() as Job).id)}
+              />
+              <ButtonOutline
+                label={(heroJob() as Job).skipNext ? "Cancel skip" : "Skip next"}
+                color={(heroJob() as Job).skipNext ? C.warning : C.text}
+                accessibilityLabel={(heroJob() as Job).skipNext ? `Cancel skip for ${(heroJob() as Job).name}` : `Skip next run of ${(heroJob() as Job).name}`}
+                onPress={() => toggleSkipNext((heroJob() as Job).id)}
+              />
+            </View>
+          </If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function FleetTile(props: { label: string; value: number; color?: string }) {
+  return (
+    <View class="flex-1" style={{ ...cardStyle, padding: 20, gap: 4, minWidth: 150 }}>
+      <Eyebrow text={props.label} />
+      <Text class={mono} style={{ fontSize: 28, fontWeight: 600, color: props.color ?? C.text }}>
+        {String(props.value)}
+      </Text>
+    </View>
+  );
+}
+
+function ScheduleTable() {
+  return (
+    <SectionCard title="Schedule">
+      <TableHeader
+        cols={[
+          { label: "Job", width: 160 },
+          { label: "Engine", width: 86 },
+          { label: "Cadence", width: 120 },
+          { label: "Backup src → dst", flex: 1, minWidth: 0 },
+          { label: "Next", width: 90 },
+          { label: "Status", width: 140 },
+          { label: "Actions", width: 48, align: "right" },
+        ]}
+      />
+      <If when={filteredJobs().length === 0}>
+        <Text style={{ padding: 20, fontSize: 13, color: C.muted }}>No jobs match this filter.</Text>
+      </If>
+      <Each of={filteredJobs()} key={(j) => j.id}>
+        {(j) => (
+          <View
+            class="flex-row items-center"
+            style={{ paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.border }}
+          >
+            <View style={{ width: 160, minWidth: 0, paddingRight: 8 }}>
+              <Text style={{ fontSize: 13, fontWeight: 600, color: C.text, numberOfLines: 1 }}>{j().name}</Text>
+            </View>
+            <View style={{ width: 86, paddingRight: 8 }}>
+              <EngineChip engine={j().engine} />
+            </View>
+            <View style={{ width: 120, minWidth: 0, paddingRight: 8 }}>
+              <Cell text={j().cron} />
+            </View>
+            <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
+              <Cell text={`${sourceLabel(j(), remotes())} → ${destLabel(j(), remotes())}`} />
+            </View>
+            <View style={{ width: 90, paddingRight: 8 }}>
+              <Cell text={j().paused || j().nextInMin == null ? "—" : wallClock(j().nextInMin ?? 0)} color={j().nextInMin != null && !j().paused ? C.text : C.muted} />
+            </View>
+            <View style={{ width: 140, paddingRight: 8, gap: 6 }}>
+              <StatusPill status={statusOf(j())} />
+              <If when={j().skipNext}>
+                <Chip text="skipping next" color={C.warning} bg="#b4530914" border="#b4530933" />
+              </If>
+              <If when={statusOf(j()) === "running"}>
+                <Cell text={`${elapsedOf(j().id)}s`} color={C.warning} />
+              </If>
+            </View>
+            <View class="items-end" style={{ width: 48 }}>
+              <JobMenu job={j} />
+            </View>
+          </View>
+        )}
+      </Each>
+    </SectionCard>
+  );
+}
+
+function ActivityRow(props: { run: () => Run }) {
+  const deleted = jobDeleted(props.run().jobName);
+  const runStatus = props.run().status;
+  const shape = shapeOf(props.run().jobName);
+  return (
+    <View
+      class="flex-row flex-wrap items-center gap-3"
+      style={{ paddingHorizontal: 24, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.border }}
+    >
+      <View class="flex-row flex-wrap items-center gap-3" style={{ flex: 1, minWidth: 0 }}>
+        <View style={{ width: 96 }}>
+          <StatusPill status={runStatus === "running" ? "running" : runStatus === "failed" ? "failed" : "ok"} />
+        </View>
+        <Text class={mono} style={{ fontSize: 12, color: deleted ? C.eyebrow : C.muted, width: 130 }}>
+          {humanWhen(props.run().ts)}
+        </Text>
+        <Text style={{ fontSize: 13, fontWeight: 600, color: deleted ? C.eyebrow : C.text, numberOfLines: 1 }}>
+          {deleted ? "(job deleted)" : props.run().jobName}
+        </Text>
+        <If when={deleted}>
+          <Chip text="job deleted" />
+        </If>
+        <If when={!!shape}>
+          <View style={{ flex: 1, minWidth: 120 }}>
+            <Cell text={shape} color={deleted ? C.eyebrow : C.muted} />
+          </View>
+        </If>
+      </View>
+      <View class="flex-row shrink-0 items-center gap-3">
+        <Cell text={props.run().size} color={deleted ? C.eyebrow : C.muted} />
+        <Cell text={props.run().duration} color={deleted ? C.eyebrow : C.muted} />
+        <Chip text={props.run().trigger === "schedule" ? "schedule" : "manual"} mono color={deleted ? C.eyebrow : C.text} />
+      </View>
+    </View>
+  );
+}
+
+function Dashboard() {
+  return (
+    <Page
+      title="Dashboard"
+      controls={
+        <>
+          <SearchBox value={jobSearch()} onChange={jobSearch.set} placeholder="Search jobs, paths..." label="Search jobs and paths" />
+          <ButtonPrimary label="New backup job" onPress={openNewJob} />
+        </>
+      }
+    >
+      <HeroCard />
+      <View class="flex-row flex-wrap gap-4">
+        <FleetTile label="TOTAL JOBS" value={fleetTotal()} />
+        <FleetTile label="ACTIVE" value={fleetActive()} color={C.healthy} />
+        <FleetTile label="PAUSED" value={fleetPaused()} color={C.warning} />
+        <FleetTile label="FAILED IN 7D" value={fleetFailed7d()} />
+      </View>
+      <ScheduleTable />
+      <SectionCard title="Recent activity">
+        <If when={runs().length === 0}>
+          <Text style={{ padding: 20, fontSize: 13, color: C.muted }}>No runs recorded yet.</Text>
+        </If>
+        <Each of={runs().slice(0, 6)} key={(r) => r.id}>
+          {(r) => <ActivityRow run={r} />}
+        </Each>
+      </SectionCard>
+      <View class="flex-row items-center gap-2">
+        <Text style={{ fontSize: 12, color: C.muted }}>ⓘ</Text>
+        <Text style={{ fontSize: 12, color: C.muted }}>
+          Tip: use Run now for an ad-hoc backup; Skip next skips only the next scheduled fire.
+        </Text>
+      </View>
+    </Page>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Screen 3 — Jobs (table + full-width detail panel)
 // ---------------------------------------------------------------------------
 
 function JobMenu(props: { job: () => Job }) {
@@ -1067,15 +1616,15 @@ function JobMenu(props: { job: () => Job }) {
       offset={4}
       popupClass="min-w-44 rounded-lg border border-border bg-popover p-1 shadow-lg"
       trigger={
-        <Button hitSlop={8} class="size-8 shrink-0 items-center justify-center rounded-lg hover:bg-muted active:bg-muted">
-          <Text class="text-lg leading-none text-muted-foreground">⋯</Text>
+        <Button hitSlop={8} class="size-8 shrink-0 items-center justify-center rounded-lg active:bg-[#f7f7f4]">
+          <Text class="text-lg leading-none" style={{ color: C.muted }}>⋯</Text>
         </Button>
       }
     >
       <MenuRow label="Run now" disabled={statusOf(props.job()) === "running"} onSelect={() => startRun(props.job().id)} />
       <MenuRow label={props.job().paused ? "Resume" : "Pause"} onSelect={() => togglePause(props.job().id)} />
       <MenuSeparator class="my-1 h-px bg-muted" />
-      <MenuRow label="Edit" onSelect={() => editing.set(props.job().id)} />
+      <MenuRow label="Edit" onSelect={() => { editing.set(props.job().id); activeTab.set("jobs"); }} />
       <MenuRow label="Clone" onSelect={() => cloneJob(props.job().id)} />
       <MenuRow label="Delete" danger onSelect={() => deleteJob(props.job().id)} />
     </Menu>
@@ -1083,88 +1632,281 @@ function JobMenu(props: { job: () => Job }) {
 }
 
 function JobRow(props: { job: () => Job }) {
+  const selected = computed(() => selectedJobId() === props.job().id);
+  const j = props.job;
   return (
     <View
-      onPress={() => editing.set(props.job().id)}
+      onPress={() => selectedJob.set(j().id)}
       role="button"
-      class="rounded-xl border border-border bg-card px-4 py-3 active:bg-muted/40"
+      class="flex-row items-center active:bg-[#f7f7f4]"
+      style={{
+        paddingHorizontal: 20,
+        paddingVertical: 12,
+        borderBottomWidth: 1,
+        borderBottomColor: C.border,
+        backgroundColor: selected() ? C.chipBg : C.card,
+      }}
     >
-      <View class="flex-row items-start gap-3">
-        <View class="min-w-0 flex-1 gap-1.5">
-          <View class="flex-row flex-wrap items-center gap-2">
-            <StatusDot status={statusOf(props.job())} />
-            <Text class="text-sm font-medium text-foreground">{props.job().name}</Text>
-            <EngineBadge engine={props.job().engine} />
-            <If when={props.job().paused}>
-              <Text class="text-[11px] uppercase tracking-wide text-muted-foreground font-mono">paused</Text>
-            </If>
-          </View>
-          <Text class="min-w-0 text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-            {`${sourceLabel(props.job(), remotes())} → ${destLabel(props.job(), remotes())}`}
-          </Text>
-          <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
-            <ScheduleChip chip={props.job().chip} />
-            <Text class="text-[11px] text-muted-foreground font-mono tabular-nums">
-              {`last ${relTime(props.job().lastTs)} · ${props.job().health === "failed" ? "failed" : props.job().health === "ok" ? "ok" : "never"}`}
-            </Text>
-            <If when={props.job().nextInMin != null && !props.job().paused}>
-              <Text class="text-[11px] text-muted-foreground font-mono tabular-nums">{`next in ${rel(props.job().nextInMin ?? 0)}`}</Text>
-            </If>
-          </View>
-          <If when={statusOf(props.job()) === "running"}>
-            <View class="mt-1 gap-1">
-              <Progress
-                value={0}
-                indeterminate
-                accessibilityLabel={`${props.job().name} is running`}
-                trackClass="h-1 overflow-hidden rounded-full bg-muted"
-                indicatorClass="h-full w-1/3 rounded-full bg-primary animate-pulse motion-reduce:animate-none"
-              />
-              <Text class="text-[11px] text-amber-600 dark:text-amber-400 font-mono tabular-nums">{`running… ${elapsedOf(props.job().id)}s`}</Text>
-            </View>
-          </If>
-        </View>
-        <JobMenu job={props.job} />
+      <View class="flex-row items-center gap-2" style={{ width: 140, minWidth: 0, paddingRight: 8 }}>
+        <StatusDot status={statusOf(j())} size={7} />
+        <Text style={{ fontSize: 13, fontWeight: 600, color: C.text, numberOfLines: 1 }}>{j().name}</Text>
       </View>
+      <View style={{ width: 72, paddingRight: 8 }}>
+        <EngineChip engine={j().engine} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
+        <Cell text={`${sourceLabel(j(), remotes())} → ${destLabel(j(), remotes())}`} color={C.muted} />
+      </View>
+      <View style={{ width: 100, minWidth: 0, paddingRight: 8 }}>
+        <Chip text={j().cron} mono />
+      </View>
+      <View style={{ width: 150, paddingRight: 8 }}>
+        <StatusPill status={statusOf(j())} />
+      </View>
+      <View style={{ width: 140, minWidth: 0, paddingRight: 8 }}>
+        <If when={statusOf(j()) === "running"}>
+          <Cell text={`running… ${elapsedOf(j().id)}s`} color={C.warning} />
+        </If>
+        <If when={statusOf(j()) !== "running"}>
+          <Cell
+            text={`${relTime(j().lastTs)} · ${j().health === "failed" ? "failed" : j().health === "ok" ? "ok" : "never"}`}
+            color={j().health === "failed" ? C.danger : C.muted}
+          />
+        </If>
+      </View>
+      <View class="flex-row items-center gap-1.5" style={{ width: 200, justifyContent: "flex-end" }}>
+        <ButtonOutline label="Run now" disabled={statusOf(j()) === "running"} accessibilityLabel={`Run now ${j().name}`} onPress={() => startRun(j().id)} />
+        <ButtonOutline
+          label="Edit"
+          accessibilityLabel={`Edit ${j().name}`}
+          onPress={() => {
+            selectedJob.set(j().id);
+            detailTab.set("edit");
+          }}
+        />
+        <ButtonOutline
+          label={j().paused ? "Resume" : "Pause"}
+          accessibilityLabel={`${j().paused ? "Resume" : "Pause"} ${j().name}`}
+          onPress={() => togglePause(j().id)}
+        />
+        <JobMenu job={j} />
+      </View>
+    </View>
+  );
+}
+
+// The selected job for the detail panel: the clicked row, else the first visible.
+const selectedJobId = computed(() => {
+  const sel = selectedJob();
+  if (sel && jobs().some((j) => j.id === sel)) return sel;
+  return filteredJobs()[0]?.id ?? null;
+});
+
+function DetailField(props: { label: string; children?: JSX.Element }) {
+  return (
+    <View style={{ gap: 4, minWidth: 200 }}>
+      <Text style={{ ...eyebrowStyle, textTransform: "uppercase", marginBottom: 2 }}>{props.label}</Text>
+      {props.children}
+    </View>
+  );
+}
+
+function JobsDetailPanel(props: { job: () => Job }) {
+  const j = props.job;
+  const isEdit = computed(() => detailTab() === "edit");
+  const edit = computed(() => detailEdits()[j().id]);
+  const srcValue = computed(() => edit()?.src ?? sourceLabel(j(), remotes()));
+  const dstValue = computed(() => edit()?.dst ?? destLabel(j(), remotes()));
+  const setSrc = (v: string) =>
+    detailEdits.update((m) => ({ ...m, [j().id]: { src: v, dst: edit()?.dst ?? destLabel(j(), remotes()) } }));
+  const setDst = (v: string) =>
+    detailEdits.update((m) => ({ ...m, [j().id]: { src: edit()?.src ?? sourceLabel(j(), remotes()), dst: v } }));
+  const includes = j().includes.split(",").map((s) => s.trim()).filter(Boolean);
+  const excludes = j().excludes.split(",").map((s) => s.trim()).filter(Boolean);
+  const retention =
+    j().engine === "restic"
+      ? `${j().retention.daily} daily / ${j().retention.weekly} weekly / ${j().retention.monthly} monthly`
+      : "—";
+
+  return (
+    <View style={{ ...cardStyle, padding: 20, gap: 14 }}>
+      <View
+        class="flex-row items-center justify-between gap-3"
+        style={{ borderBottomWidth: 1, borderBottomColor: C.border, paddingBottom: 10 }}
+      >
+        <View class="flex-row items-center gap-2.5">
+          <StatusDot status={statusOf(j())} size={8} />
+          <Text style={{ fontSize: 14, fontWeight: 600, color: C.text }}>{j().name}</Text>
+          <EngineChip engine={j().engine} />
+        </View>
+        <If when={j().skipNext}>
+          <Chip text="skipping next" color={C.warning} bg="#b4530914" border="#b4530933" />
+        </If>
+      </View>
+
+      <View
+        class="flex-row p-1 rounded-xl"
+        style={{ backgroundColor: C.canvas, borderColor: C.border, borderWidth: 1, borderRadius: 12 }}
+      >
+        <Button
+          class="flex-1 items-center rounded-lg py-1.5"
+          style={isEdit() ? {} : { backgroundColor: "#0f766e1a", borderRadius: 10 }}
+          accessibilityLabel="Details tab"
+          onPress={() => detailTab.set("details")}
+        >
+          <Text style={{ fontSize: 12, fontWeight: isEdit() ? 500 : 600, color: isEdit() ? C.muted : C.primary }}>Details</Text>
+        </Button>
+        <Button
+          class="flex-1 items-center rounded-lg py-1.5"
+          style={isEdit() ? { backgroundColor: "#0f766e1a", borderRadius: 10 } : {}}
+          accessibilityLabel="Edit tab"
+          onPress={() => detailTab.set("edit")}
+        >
+          <Text style={{ fontSize: 12, fontWeight: isEdit() ? 600 : 500, color: isEdit() ? C.primary : C.muted }}>Edit</Text>
+        </Button>
+      </View>
+
+      <Text style={{ fontSize: 12, color: C.eyebrow }}>Loaded from selected job</Text>
+
+      <View class="flex-row flex-wrap" style={{ gap: 16, columnGap: 24 }}>
+        <View style={{ width: "47%", minWidth: 240 }}>
+          <DetailField label="Source">
+            <If
+              when={isEdit()}
+              else={<Cell text={srcValue()} color={C.text} size={13} />}
+            >
+              <Input
+                value={srcValue()}
+                onChange={({ value }) => setSrc(value)}
+                accessibilityLabel={`Source path for ${j().name}`}
+                autoCorrect={false}
+                autoCapitalize="none"
+                class={mono}
+                style={inputStyle}
+              />
+            </If>
+          </DetailField>
+        </View>
+        <View style={{ width: "47%", minWidth: 240 }}>
+          <DetailField label="Destination">
+            <If
+              when={isEdit()}
+              else={<Cell text={dstValue()} color={C.text} size={13} />}
+            >
+              <Input
+                value={dstValue()}
+                onChange={({ value }) => setDst(value)}
+                accessibilityLabel={`Destination path for ${j().name}`}
+                autoCorrect={false}
+                autoCapitalize="none"
+                class={mono}
+                style={inputStyle}
+              />
+            </If>
+          </DetailField>
+        </View>
+        <View style={{ width: "47%", minWidth: 240 }}>
+          <DetailField label="Schedule">
+            <View
+              class="flex-row items-center justify-between rounded-xl"
+              style={{ backgroundColor: C.canvas, borderColor: C.border, borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 6 }}
+            >
+              <Cell text={j().cron} color={C.text} />
+              <Text style={{ fontSize: 12, color: C.muted }}>{cronHuman(j().cron)}</Text>
+            </View>
+          </DetailField>
+        </View>
+        <View style={{ width: "47%", minWidth: 240 }}>
+          <DetailField label="Includes / Excludes">
+            <View class="flex-row flex-wrap gap-1.5">
+              <Each of={includes} key={(s: string, i: number) => `i${i}-${s}`}>
+                {(s) => <Chip text={`+ ${s()}`} mono color={C.healthy} bg="#15803d14" border="#15803d33" />}
+              </Each>
+              <Each of={excludes} key={(s: string, i: number) => `e${i}-${s}`}>
+                {(s) => <Chip text={`- ${s()}`} mono />}
+              </Each>
+              <If when={includes.length === 0 && excludes.length === 0}>
+                <Text style={{ fontSize: 12, color: C.muted }}>none</Text>
+              </If>
+            </View>
+          </DetailField>
+        </View>
+        <View style={{ width: "47%", minWidth: 240 }}>
+          <DetailField label="Retention">
+            <Text style={{ fontSize: 13, color: C.text }}>{retention}</Text>
+          </DetailField>
+        </View>
+      </View>
+
+      <If when={isEdit()}>
+        <View
+          class="flex-row justify-end gap-2"
+          style={{ borderTopWidth: 1, borderTopColor: C.border, paddingTop: 12 }}
+        >
+          <ButtonOutline
+            label="Cancel"
+            onPress={() => {
+              detailEdits.update((m) => {
+                const next = { ...m };
+                delete next[j().id];
+                return next;
+              });
+              detailTab.set("details");
+            }}
+          />
+          <ButtonPrimary label="Save changes" onPress={() => saveDetailPaths(j())} />
+        </View>
+      </If>
     </View>
   );
 }
 
 function JobsList() {
   return (
-    <Scroll class="flex-1">
-      <View class="gap-3 p-4">
-        <View class="flex-row flex-wrap items-center justify-between gap-3">
-          <Text class="text-base font-semibold text-foreground">Jobs</Text>
-          <Button onPress={() => editing.set("new")} class="rounded-lg bg-primary px-3 py-2 active:bg-primary/90">
-            <Text class="text-sm font-medium text-primary-foreground">New job</Text>
-          </Button>
-        </View>
-        <View class="flex-row flex-wrap gap-2">
-          <Each of={FILTERS} key={(f) => f.key}>
-            {(f) => (
-              <FilterChip
-                label={f().label}
-                mono={f().mono}
-                selected={jobFilter() === f().key}
-                onSelect={() => jobFilter.set(f().key)}
-              />
-            )}
-          </Each>
-        </View>
+    <Page
+      title="Jobs"
+      controls={
+        <>
+          <SearchBox value={jobSearch()} onChange={jobSearch.set} placeholder="Search jobs or paths..." label="Search jobs" />
+          <Pick
+            items={JOB_STATUS_ITEMS}
+            value={jobFilter()}
+            onChange={jobFilter.set}
+            label={JOB_STATUS_ITEMS.find((i) => i.value === jobFilter())?.title ?? "All statuses"}
+          />
+          <ButtonPrimary label="New backup job" onPress={() => editing.set("new")} />
+        </>
+      }
+    >
+      <SectionCard>
+        <TableHeader
+          cols={[
+            { label: "Job", width: 140 },
+            { label: "Engine", width: 72 },
+            { label: "Source → destination", flex: 1, minWidth: 0 },
+            { label: "Cadence", width: 100 },
+            { label: "Status", width: 150 },
+            { label: "Last run", width: 140 },
+            { label: "Actions", width: 200, align: "right" },
+          ]}
+        />
+        <If when={filteredJobs().length === 0}>
+          <Text style={{ padding: 20, fontSize: 13, color: C.muted }}>No jobs match this filter.</Text>
+        </If>
         <Each of={filteredJobs()} key={(j) => j.id}>
           {(j) => <JobRow job={j} />}
         </Each>
-        <If when={filteredJobs().length === 0}>
-          <Text class="py-6 text-center text-sm text-muted-foreground">No jobs match this filter.</Text>
-        </If>
-      </View>
-    </Scroll>
+      </SectionCard>
+
+      <If when={!!selectedJobId()}>
+        <JobsDetailPanel job={() => jobs().find((x) => x.id === (selectedJobId() as string)) as Job} />
+      </If>
+    </Page>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Job editor
+// Job editor (full form — reached from the ⋯ menu / New backup job)
 // ---------------------------------------------------------------------------
 
 function Editor() {
@@ -1267,230 +2009,235 @@ function Editor() {
   };
 
   return (
-    <Scroll class="flex-1">
-      <View class="gap-4 p-4">
-        <View class="flex-row items-center gap-3">
-          <Button onPress={() => editing.set(null)} class="rounded-lg border border-border px-3 py-2 active:bg-muted">
-            <Text class="text-sm text-foreground">‹ Jobs</Text>
-          </Button>
-          <Text class="min-w-0 flex-1 text-base font-semibold text-foreground" style={{ numberOfLines: 1 }}>
-            {id === "new" ? "New backup job" : `Edit ${initial?.name ?? ""}`}
-          </Text>
-        </View>
-
-        <Card title="Job">
-          <Field label="Name">
-            <Input
-              value={name()}
-              onChange={({ value }) => name.set(value)}
-              placeholder="photos-mirror"
-              autoCorrect={false}
-              autoCapitalize="none"
-              class={INPUT}
-            />
-          </Field>
-          <Field label="Engine">
-            <View class="flex-row gap-2">
-              <Button
-                selected={engine() === "restic"}
-                onPress={() => engine.set("restic")}
-                class="flex-1 items-center rounded-lg border border-border px-3 py-2 selected:border-primary/60 selected:bg-primary/10"
-              >
-                <Text class={`text-sm font-medium font-mono ${engine() === "restic" ? "text-primary" : "text-muted-foreground"}`}>restic</Text>
-              </Button>
-              <Button
-                selected={engine() === "rsync"}
-                onPress={() => engine.set("rsync")}
-                class="flex-1 items-center rounded-lg border border-border px-3 py-2 selected:border-primary/60 selected:bg-primary/10"
-              >
-                <Text class={`text-sm font-medium font-mono ${engine() === "rsync" ? "text-primary" : "text-muted-foreground"}`}>rsync</Text>
-              </Button>
-              <Button
-                selected={engine() === "zip"}
-                onPress={() => engine.set("zip")}
-                class="flex-1 items-center rounded-lg border border-border px-3 py-2 selected:border-primary/60 selected:bg-primary/10"
-              >
-                <Text class={`text-sm font-medium font-mono ${engine() === "zip" ? "text-primary" : "text-muted-foreground"}`}>zip</Text>
-              </Button>
-            </View>
-          </Field>
-          <Field label={engine() === "rsync" || engine() === "zip" ? "Source type" : "Source type (restic only · locked to local)"}>
-            <If
-              when={engine() === "rsync" || engine() === "zip"}
-              else={
-                <View class="flex-row items-center rounded-lg border border-border bg-muted/40 px-3 py-2">
-                  <Text class="text-sm text-muted-foreground">Local path · restic only</Text>
-                </View>
-              }
+    <Page title={id === "new" ? "New backup job" : `Edit ${initial?.name ?? ""}`}>
+      <Card title="Job">
+        <Field label="Name">
+          <Input
+            value={name()}
+            onChange={({ value }) => name.set(value)}
+            placeholder="photos-mirror"
+            autoCorrect={false}
+            autoCapitalize="none"
+            style={inputStyle}
+          />
+        </Field>
+        <Field label="Engine">
+          <View class="flex-row gap-2">
+            <Button
+              selected={engine() === "restic"}
+              onPress={() => engine.set("restic")}
+              class="flex-1 items-center rounded-[10px] border border-border px-3 py-2 selected:border-primary/60 selected:bg-primary/10"
             >
-              <Pick
-                items={SOURCE_TYPES}
-                value={sourceType()}
-                onChange={(v) => sourceType.set(v as "local" | "ssh")}
-                label={sourceType() === "ssh" ? "SSH remote (pull)" : "Local path"}
-              />
-            </If>
-          </Field>
-          <If when={(engine() === "rsync" || engine() === "zip") && sourceType() === "ssh"}>
-            <Field label="Source remote">
-              <Pick items={remoteItems()} value={sourceRemote()} onChange={(v) => sourceRemote.set(v)} label={remotes().find((r) => r.id === sourceRemote())?.alias ?? "pick a remote"} />
-            </Field>
-          </If>
-          <Field label={(engine() === "rsync" || engine() === "zip") && sourceType() === "ssh" ? "Path on source remote" : "Source path"}>
-            <Input
-              value={sourcePath()}
-              onChange={({ value }) => sourcePath.set(value)}
-              placeholder={engine() === "rsync" && sourceType() === "ssh" ? "/volume1/photos" : "/data/photos"}
-              autoCorrect={false}
-              autoCapitalize="none"
-              class={`${INPUT} font-mono`}
-            />
-          </Field>
-        </Card>
-
-        <Card title="Destination">
-          <Field label="Destination type">
-            <Pick items={DEST_TYPES} value={destType()} onChange={(v) => destType.set(v as "local" | "ssh")} label={destType() === "ssh" ? "SSH remote" : "Local path"} />
-          </Field>
-          <If when={destType() === "ssh"}>
-            <Field label="Remote">
-              <Pick items={remoteItems()} value={remoteId()} onChange={(v) => remoteId.set(v)} label={remoteTitle()} />
-            </Field>
-          </If>
-          <Field label={destType() === "ssh" ? "Path on remote" : "Destination path"}>
-            <Input
-              value={destPath()}
-              onChange={({ value }) => destPath.set(value)}
-              placeholder={destType() === "ssh" ? "/srv/repo" : "/mnt/nas-usb/photos"}
-              autoCorrect={false}
-              autoCapitalize="none"
-              class={`${INPUT} font-mono`}
-            />
-          </Field>
-        </Card>
-
-        <Card title="Filters">
-          <Field label="Includes (comma-separated)">
-            <Input
-              value={includes()}
-              onChange={({ value }) => includes.set(value)}
-              placeholder="*.png, raw/"
-              autoCorrect={false}
-              autoCapitalize="none"
-              class={`${INPUT} font-mono`}
-            />
-          </Field>
-          <Field label="Excludes (comma-separated)">
-            <Input
-              value={excludes()}
-              onChange={({ value }) => excludes.set(value)}
-              placeholder="node_modules, .venv"
-              autoCorrect={false}
-              autoCapitalize="none"
-              class={`${INPUT} font-mono`}
-            />
-          </Field>
-        </Card>
-
-        <Card title="Schedule">
-          <View class="flex-row flex-wrap gap-2">
-            <Each of={PRESETS} key={(p) => p.key}>
-              {(p) => (
-                <Button
-                  selected={preset() === p().key}
-                  onPress={() => preset.set(p().key)}
-                  class="rounded-full border border-border px-3 py-1.5 selected:border-primary/60 selected:bg-primary/10"
-                >
-                  <Text class={`text-xs font-mono ${preset() === p().key ? "text-primary" : "text-muted-foreground"}`}>{p().label}</Text>
-                </Button>
-              )}
-            </Each>
+              <Text class={`font-mono ${engine() === "restic" ? "text-primary" : "text-muted-foreground"}`} style={{ fontSize: 13, fontWeight: 500 }}>restic</Text>
+            </Button>
+            <Button
+              selected={engine() === "rsync"}
+              onPress={() => engine.set("rsync")}
+              class="flex-1 items-center rounded-[10px] border border-border px-3 py-2 selected:border-primary/60 selected:bg-primary/10"
+            >
+              <Text class={`font-mono ${engine() === "rsync" ? "text-primary" : "text-muted-foreground"}`} style={{ fontSize: 13, fontWeight: 500 }}>rsync</Text>
+            </Button>
+            <Button
+              selected={engine() === "zip"}
+              onPress={() => engine.set("zip")}
+              class="flex-1 items-center rounded-[10px] border border-border px-3 py-2 selected:border-primary/60 selected:bg-primary/10"
+            >
+              <Text class={`font-mono ${engine() === "zip" ? "text-primary" : "text-muted-foreground"}`} style={{ fontSize: 13, fontWeight: 500 }}>zip</Text>
+            </Button>
           </View>
-          <If when={preset() === "custom"}>
-            <Field label="Cron expression">
-              <Input
-                value={cron()}
-                onChange={({ value }) => cron.set(value)}
-                placeholder="0 */6 * * *"
-                autoCorrect={false}
-                autoCapitalize="none"
-                class={`${INPUT} font-mono`}
-              />
-              <Text class={`text-[11px] font-mono ${cronOk() ? "text-muted-foreground" : "text-destructive"}`}>
-                {cronOk() ? "cron ok" : "5 space-separated fields · e.g. 0 */6 * * *"}
-              </Text>
-            </Field>
+        </Field>
+        <Field label={engine() === "rsync" || engine() === "zip" ? "Source type" : "Source type (restic only · locked to local)"}>
+          <If
+            when={engine() === "rsync" || engine() === "zip"}
+            else={
+              <View class="flex-row items-center rounded-[10px] px-3 py-2" style={{ backgroundColor: C.canvas, borderColor: C.border, borderWidth: 1, borderRadius: 10 }}>
+                <Text style={{ fontSize: 13, color: C.muted }}>Local path · restic only</Text>
+              </View>
+            }
+          >
+            <Pick
+              items={SOURCE_TYPES}
+              value={sourceType()}
+              onChange={(v) => sourceType.set(v as "local" | "ssh")}
+              label={sourceType() === "ssh" ? "SSH remote (pull)" : "Local path"}
+            />
           </If>
-          <Text class="text-[11px] text-muted-foreground font-mono">{`chip: ${scheduleChip() || "—"}`}</Text>
-        </Card>
-
-        <If when={engine() === "restic"}>
-          <Card title="Retention">
-            <View class="flex-row gap-2">
-              <View class="flex-1 gap-1">
-                <Text class="text-[11px] text-muted-foreground font-mono">keep daily</Text>
-                <Input
-                  value={keepDaily()}
-                  onChange={({ value }) => keepDaily.set(value)}
-                  keyboardType="number-pad"
-                  class={`${INPUT} font-mono`}
-                />
-              </View>
-              <View class="flex-1 gap-1">
-                <Text class="text-[11px] text-muted-foreground font-mono">keep weekly</Text>
-                <Input
-                  value={keepWeekly()}
-                  onChange={({ value }) => keepWeekly.set(value)}
-                  keyboardType="number-pad"
-                  class={`${INPUT} font-mono`}
-                />
-              </View>
-              <View class="flex-1 gap-1">
-                <Text class="text-[11px] text-muted-foreground font-mono">keep monthly</Text>
-                <Input
-                  value={keepMonthly()}
-                  onChange={({ value }) => keepMonthly.set(value)}
-                  keyboardType="number-pad"
-                  class={`${INPUT} font-mono`}
-                />
-              </View>
-            </View>
-          </Card>
+        </Field>
+        <If when={(engine() === "rsync" || engine() === "zip") && sourceType() === "ssh"}>
+          <Field label="Source remote">
+            <Pick items={remoteItems()} value={sourceRemote()} onChange={(v) => sourceRemote.set(v)} label={remotes().find((r) => r.id === sourceRemote())?.alias ?? "pick a remote"} />
+          </Field>
         </If>
+        <Field label={(engine() === "rsync" || engine() === "zip") && sourceType() === "ssh" ? "Path on source remote" : "Source path"}>
+          <Input
+            value={sourcePath()}
+            onChange={({ value }) => sourcePath.set(value)}
+            placeholder={engine() === "rsync" && sourceType() === "ssh" ? "/volume1/photos" : "/data/photos"}
+            autoCorrect={false}
+            autoCapitalize="none"
+            class={mono}
+            style={inputStyle}
+          />
+        </Field>
+      </Card>
 
-        <If when={engine() === "rsync"}>
-          <Card title="Transfer options">
-            <SwitchRow label="--archive" checked={arch()} onChange={arch.set} />
-            <SwitchRow label="--delete" checked={del()} onChange={del.set} />
-            <SwitchRow label="--compress" checked={comp()} onChange={comp.set} />
-            <Field label="Bandwidth limit (KB/s · empty = unlimited)">
-              <Input
-                value={bw()}
-                onChange={({ value }) => bw.set(value)}
-                keyboardType="number-pad"
-                placeholder="unlimited"
-                class={`${INPUT} font-mono`}
-              />
-            </Field>
-          </Card>
+      <Card title="Destination">
+        <Field label="Destination type">
+          <Pick items={DEST_TYPES} value={destType()} onChange={(v) => destType.set(v as "local" | "ssh")} label={destType() === "ssh" ? "SSH remote" : "Local path"} />
+        </Field>
+        <If when={destType() === "ssh"}>
+          <Field label="Remote">
+            <Pick items={remoteItems()} value={remoteId()} onChange={(v) => remoteId.set(v)} label={remoteTitle()} />
+          </Field>
         </If>
+        <Field label={destType() === "ssh" ? "Path on remote" : "Destination path"}>
+          <Input
+            value={destPath()}
+            onChange={({ value }) => destPath.set(value)}
+            placeholder={destType() === "ssh" ? "/srv/repo" : "/mnt/nas-usb/photos"}
+            autoCorrect={false}
+            autoCapitalize="none"
+            class={mono}
+            style={inputStyle}
+          />
+        </Field>
+      </Card>
 
-        <If when={attempted() && invalid()}>
-          <Text class="text-xs text-destructive">Name, source and destination are required.</Text>
-        </If>
+      <Card title="Filters">
+        <Field label="Includes (comma-separated)">
+          <Input
+            value={includes()}
+            onChange={({ value }) => includes.set(value)}
+            placeholder="*.png, raw/"
+            autoCorrect={false}
+            autoCapitalize="none"
+            class={mono}
+            style={inputStyle}
+          />
+        </Field>
+        <Field label="Excludes (comma-separated)">
+          <Input
+            value={excludes()}
+            onChange={({ value }) => excludes.set(value)}
+            placeholder="node_modules, .venv"
+            autoCorrect={false}
+            autoCapitalize="none"
+            class={mono}
+            style={inputStyle}
+          />
+        </Field>
+      </Card>
 
-        <View class="flex-row justify-end gap-2">
-          <Button onPress={() => editing.set(null)} class="rounded-lg border border-border px-4 py-2.5 active:bg-muted">
-            <Text class="text-sm text-foreground">Cancel</Text>
-          </Button>
-          <Button onPress={save} class="rounded-lg bg-primary px-4 py-2.5 active:bg-primary/90">
-            <Text class="text-sm font-medium text-primary-foreground">Save</Text>
-          </Button>
+      <Card title="Schedule">
+        <View class="flex-row flex-wrap gap-2">
+          <Each of={PRESETS} key={(p) => p.key}>
+            {(p) => (
+              <Button
+                selected={preset() === p().key}
+                onPress={() => preset.set(p().key)}
+                class="rounded-full border border-border px-3 py-1.5 selected:border-primary/60 selected:bg-primary/10"
+              >
+                <Text class={`font-mono ${preset() === p().key ? "text-primary" : "text-muted-foreground"}`} style={{ fontSize: 12 }}>{p().label}</Text>
+              </Button>
+            )}
+          </Each>
         </View>
+        <If when={preset() === "custom"}>
+          <Field label="Cron expression">
+            <Input
+              value={cron()}
+              onChange={({ value }) => cron.set(value)}
+              placeholder="0 */6 * * *"
+              autoCorrect={false}
+              autoCapitalize="none"
+              class={mono}
+              style={inputStyle}
+            />
+            <Text class={mono} style={{ fontSize: 11, color: cronOk() ? C.muted : C.danger }}>
+              {cronOk() ? "cron ok" : "5 space-separated fields · e.g. 0 */6 * * *"}
+            </Text>
+          </Field>
+        </If>
+        <Text class={mono} style={{ fontSize: 11, color: C.muted }}>{`chip: ${scheduleChip() || "—"}`}</Text>
+      </Card>
+
+      <If when={engine() === "restic"}>
+        <Card title="Retention">
+          <View class="flex-row gap-2">
+            <View class="flex-1" style={{ gap: 4 }}>
+              <Text class={mono} style={{ fontSize: 11, color: C.muted }}>keep daily</Text>
+              <Input
+                value={keepDaily()}
+                onChange={({ value }) => keepDaily.set(value)}
+                keyboardType="number-pad"
+                class={mono}
+                style={inputStyle}
+              />
+            </View>
+            <View class="flex-1" style={{ gap: 4 }}>
+              <Text class={mono} style={{ fontSize: 11, color: C.muted }}>keep weekly</Text>
+              <Input
+                value={keepWeekly()}
+                onChange={({ value }) => keepWeekly.set(value)}
+                keyboardType="number-pad"
+                class={mono}
+                style={inputStyle}
+              />
+            </View>
+            <View class="flex-1" style={{ gap: 4 }}>
+              <Text class={mono} style={{ fontSize: 11, color: C.muted }}>keep monthly</Text>
+              <Input
+                value={keepMonthly()}
+                onChange={({ value }) => keepMonthly.set(value)}
+                keyboardType="number-pad"
+                class={mono}
+                style={inputStyle}
+              />
+            </View>
+          </View>
+        </Card>
+      </If>
+
+      <If when={engine() === "rsync"}>
+        <Card title="Transfer options">
+          <SwitchRow label="--archive" checked={arch()} onChange={arch.set} />
+          <SwitchRow label="--delete" checked={del()} onChange={del.set} />
+          <SwitchRow label="--compress" checked={comp()} onChange={comp.set} />
+          <Field label="Bandwidth limit (KB/s · empty = unlimited)">
+            <Input
+              value={bw()}
+              onChange={({ value }) => bw.set(value)}
+              keyboardType="number-pad"
+              placeholder="unlimited"
+              class={mono}
+              style={inputStyle}
+            />
+          </Field>
+        </Card>
+      </If>
+
+      <If when={attempted() && invalid()}>
+        <Text style={{ fontSize: 12, color: C.danger }}>Name, source and destination are required.</Text>
+      </If>
+
+      <View class="flex-row justify-end gap-2">
+        <ButtonOutline label="Cancel" onPress={() => editing.set(null)} />
+        <ButtonPrimary label="Save" onPress={save} />
       </View>
-    </Scroll>
+    </Page>
   );
 }
+
+const DEST_TYPES = [
+  { value: "local", title: "Local path" },
+  { value: "ssh", title: "SSH remote" },
+];
+
+// Source types: ssh (pull) is selectable for engine = rsync or zip (zip packs on the remote, then uploads).
+const SOURCE_TYPES = [
+  { value: "local", title: "Local path" },
+  { value: "ssh", title: "SSH remote (pull)" },
+];
 
 function Jobs() {
   return (
@@ -1501,7 +2248,7 @@ function Jobs() {
 }
 
 // ---------------------------------------------------------------------------
-// Remotes
+// Screen 4 — Remotes + remote editor modal
 // ---------------------------------------------------------------------------
 
 function RemoteMenu(props: { remote: () => Remote }) {
@@ -1510,8 +2257,8 @@ function RemoteMenu(props: { remote: () => Remote }) {
       offset={4}
       popupClass="min-w-44 rounded-lg border border-border bg-popover p-1 shadow-lg"
       trigger={
-        <Button hitSlop={8} class="size-8 shrink-0 items-center justify-center rounded-lg hover:bg-muted active:bg-muted">
-          <Text class="text-lg leading-none text-muted-foreground">⋯</Text>
+        <Button hitSlop={8} class="size-8 shrink-0 items-center justify-center rounded-lg active:bg-[#f7f7f4]">
+          <Text class="text-lg leading-none" style={{ color: C.muted }}>⋯</Text>
         </Button>
       }
     >
@@ -1529,50 +2276,65 @@ function RemoteMenu(props: { remote: () => Remote }) {
   );
 }
 
-function RemoteRow(props: { remote: () => Remote }) {
+function RemoteCard(props: { remote: () => Remote }) {
+  const r = props.remote;
   return (
-    <View class="rounded-xl border border-border bg-card px-4 py-3">
-      <View class="flex-row items-start gap-3">
-        <View class="min-w-0 flex-1 gap-1">
+    <View style={{ ...cardStyle, padding: 20 }}>
+      <View class="flex-row items-start justify-between gap-3">
+        <View style={{ gap: 6, minWidth: 0, flex: 1 }}>
           <View class="flex-row flex-wrap items-center gap-2">
-            <Text class="text-sm font-medium text-foreground">{props.remote().alias}</Text>
-            <View class="rounded-md border border-border px-1.5 py-0.5">
-              <Text class="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground font-mono">{props.remote().auth}</Text>
-            </View>
-            <If when={props.remote().passwordSet}>
-              <Text class="text-[10px] text-muted-foreground font-mono">● password set</Text>
+            <Text style={{ fontSize: 14, fontWeight: 600, color: C.text }}>{r().alias}</Text>
+            <AuthChip auth={r().auth} />
+            <If when={r().passwordSet}>
+              <Text class={mono} style={{ fontSize: 10, color: C.muted }}>● password set</Text>
             </If>
           </View>
-          <Text class="text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-            {`${props.remote().user}@${props.remote().host}:${props.remote().port}`}
-          </Text>
-          <If when={!!props.remote().keyPath}>
-            <Text class="text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-              {`key · ${props.remote().keyPath}`}
-            </Text>
+          <Cell text={`${r().user}@${r().host}:${r().port}`} size={12} />
+          <If when={!!r().keyPath}>
+            <Cell text={`key · ${r().keyPath}`} size={12} />
           </If>
-          <If when={!!lastChecks()[props.remote().id]}>
-            <Text class="text-[11px] text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-              {`last check · ${lastChecks()[props.remote().id]}`}
-            </Text>
+          <If when={!!lastChecks()[r().id]}>
+            <View style={{ marginTop: 4 }}>
+              <CheckChips summary={lastChecks()[r().id]} />
+            </View>
           </If>
-          <If when={testingRemote() === props.remote().id}>
+          <If when={testingRemote() === r().id}>
             <View class="mt-0.5 flex-row items-center gap-2">
               <Spinner />
-              <Text class="text-[11px] text-muted-foreground font-mono">testing connection…</Text>
+              <Text class={mono} style={{ fontSize: 11, color: C.muted }}>testing connection…</Text>
             </View>
           </If>
         </View>
-        <RemoteMenu remote={props.remote} />
+        <RemoteMenu remote={r} />
       </View>
     </View>
   );
 }
 
-// Remote dialog — add and full edit. The password field is write-only:
-// blank in edit mode = unchanged; typed = overwrite. It is sent to
-// `remotes ... --password-stdin` via the child's stdin (never argv,
-// never a log), and there is no read-back of any secret anywhere.
+// Auth method chip — uppercase mono chip per the mockup.
+function AuthChip(props: { auth: "key" | "password" }) {
+  return (
+    <View
+      class="shrink-0 rounded-lg"
+      style={{
+        backgroundColor: C.canvas,
+        borderColor: C.border,
+        borderWidth: 1,
+        paddingHorizontal: 8,
+        paddingVertical: 1,
+      }}
+    >
+      <Text class={mono} style={{ fontSize: 10, fontWeight: 600, letterSpacing: 0.4, color: C.muted, textTransform: "uppercase" }}>
+        {props.auth === "key" ? "ssh key" : "password"}
+      </Text>
+    </View>
+  );
+}
+
+// Remote dialog — add and full edit, per the Stitch remote-editor mockup.
+// The password field is write-only (masked): blank in edit mode = unchanged;
+// typed = overwrite. It is sent to `remotes ... --password-stdin` via the
+// child's stdin (never argv, never a log); no secret is ever read back.
 function RemoteDialog() {
   const editId = editRemoteId();
   const initial = editId ? (remotes().find((r) => r.id === editId) ?? null) : null;
@@ -1581,12 +2343,14 @@ function RemoteDialog() {
   const port = signal(initial ? String(initial.port) : "22");
   const user = signal(initial?.user ?? "");
   const keyPath = signal(initial?.keyPath ?? (initial ? "" : "~/.ssh/id_ed25519"));
-  const auth = signal<"key" | "password">(initial?.auth ?? (initial ? "key" : "key"));
+  const auth = signal<"key" | "password">(initial?.auth ?? "key");
   const password = signal(""); // write-only: never prefilled, never shown back
   const attempted = signal(false);
   const saving = signal(false);
 
   const invalid = computed(() => !alias().trim() || !host().trim());
+  // id of the remote being edited ("" in add mode) — keeps narrowing simple in JSX
+  const probeId = computed(() => initial?.id ?? "");
 
   const reset = () => {
     attempted.set(false);
@@ -1656,67 +2420,132 @@ function RemoteDialog() {
         if (!open) close();
       }}
       backdropClass="bg-black/40"
-      class="m-auto w-[380px] max-w-[90%] gap-3 rounded-2xl border border-border bg-card p-5"
-      accessibilityLabel={initial === null ? "Add remote" : "Edit remote"}
+      class="m-auto gap-4"
+      style={{
+        width: 600,
+        maxWidth: "92%",
+        backgroundColor: C.card,
+        borderColor: C.border,
+        borderWidth: 1,
+        borderRadius: 12,
+        padding: 24,
+        boxShadow: "0 12px 32px rgba(20,22,28,0.18)",
+      }}
+      accessibilityLabel={initial === null ? "Add remote" : `Edit remote — ${initial.id}`}
     >
-      <Text class="text-base font-semibold text-foreground">{initial === null ? "Add remote" : `Edit ${initial.id}`}</Text>
-      <Scroll class="max-h-[420px]">
-        <View class="gap-3">
-          <Field label="Name">
-            <Input value={alias()} onChange={({ value }) => alias.set(value)} placeholder="nas" autoCorrect={false} autoCapitalize="none" class={INPUT} />
-          </Field>
-          <View class="flex-row gap-2">
-            <View class="flex-[2] gap-1.5">
-              <Field label="Host">
-                <Input value={host()} onChange={({ value }) => host.set(value)} placeholder="192.168.8.10" autoCorrect={false} autoCapitalize="none" class={`${INPUT} font-mono`} />
+      <View style={{ gap: 4 }}>
+        <Text style={{ fontSize: 18, fontWeight: 600, color: C.text }}>
+          {initial === null ? "Add remote" : `Edit remote — ${initial.id}`}
+        </Text>
+        <Text style={{ fontSize: 13, color: C.muted }}>
+          SSH connection used by backup jobs. Credentials are stored in an encrypted vault.
+        </Text>
+      </View>
+      <Scroll style={{ maxHeight: 420 }}>
+        <View style={{ gap: 14 }}>
+          <View class="flex-row gap-3">
+            <View class="flex-1">
+              <Field label="Name">
+                <Input value={alias()} onChange={({ value }) => alias.set(value)} placeholder="nas" autoCorrect={false} autoCapitalize="none" style={inputStyle} />
               </Field>
             </View>
-            <View class="flex-1 gap-1.5">
-              <Field label="Port">
-                <Input value={port()} onChange={({ value }) => port.set(value)} keyboardType="number-pad" class={`${INPUT} font-mono`} />
+            <View class="flex-1">
+              <Field label="Host">
+                <Input value={host()} onChange={({ value }) => host.set(value)} placeholder="192.168.8.10" autoCorrect={false} autoCapitalize="none" class={mono} style={inputStyle} />
               </Field>
             </View>
           </View>
-          <Field label="User">
-            <Input value={user()} onChange={({ value }) => user.set(value)} placeholder="leilei" autoCorrect={false} autoCapitalize="none" class={`${INPUT} font-mono`} />
-          </Field>
-          <Field label="Auth">
-            <Pick
-              items={[{ value: "key", title: "Key" }, { value: "password", title: "Password" }]}
-              value={auth()}
-              onChange={(v) => auth.set(v === "password" ? "password" : "key")}
-              label={auth() === "password" ? "Password" : "Key"}
-            />
+          <View class="flex-row gap-3">
+            <View style={{ width: 100 }}>
+              <Field label="Port">
+                <Input value={port()} onChange={({ value }) => port.set(value)} keyboardType="number-pad" class={mono} style={inputStyle} />
+              </Field>
+            </View>
+            <View class="flex-1">
+              <Field label="User">
+                <Input value={user()} onChange={({ value }) => user.set(value)} placeholder="leilei" autoCorrect={false} autoCapitalize="none" class={mono} style={inputStyle} />
+              </Field>
+            </View>
+          </View>
+          <Field label="Auth method">
+            <View
+              class="flex-row self-start rounded-xl p-1"
+              style={{ backgroundColor: C.canvas, borderColor: C.border, borderWidth: 1, borderRadius: 12 }}
+            >
+              <Button
+                class="rounded-lg px-4 py-1.5"
+                style={auth() === "key" ? { backgroundColor: C.primary, borderRadius: 10 } : {}}
+                accessibilityLabel="SSH key auth"
+                onPress={() => auth.set("key")}
+              >
+                <Text style={{ fontSize: 12, fontWeight: 500, color: auth() === "key" ? C.white : C.muted }}>SSH key</Text>
+              </Button>
+              <Button
+                class="rounded-lg px-4 py-1.5"
+                style={auth() === "password" ? { backgroundColor: C.primary, borderRadius: 10 } : {}}
+                accessibilityLabel="Password auth"
+                onPress={() => auth.set("password")}
+              >
+                <Text style={{ fontSize: 12, fontWeight: 500, color: auth() === "password" ? C.white : C.muted }}>Password</Text>
+              </Button>
+            </View>
           </Field>
           <If when={auth() === "key"}>
-            <Field label="Key path">
-              <Input value={keyPath()} onChange={({ value }) => keyPath.set(value)} autoCorrect={false} autoCapitalize="none" class={`${INPUT} font-mono`} />
+            <Field label="SSH key path">
+              <Input value={keyPath()} onChange={({ value }) => keyPath.set(value)} autoCorrect={false} autoCapitalize="none" class={mono} style={inputStyle} />
             </Field>
           </If>
-          <If when={auth() === "password"}>
-            <Field label={initial?.passwordSet ? "Password (•••••• set · blank = unchanged)" : "Password"}>
-              <Input
-                value={password()}
-                onChange={({ value }) => password.set(value)}
-                placeholder={initial?.passwordSet ? "•••••• (set)" : "type to set"}
-                autoCorrect={false}
-                autoCapitalize="none"
-                class={`${INPUT} font-mono`}
+          <Field label="Password (write-only)">
+            <Input
+              value={password()}
+              onChange={({ value }) => password.set(value)}
+              placeholder={initial?.passwordSet ? "Leave blank to keep the stored password" : "type to set"}
+              masked={true}
+              autoCorrect={false}
+              autoCapitalize="none"
+              style={inputStyle}
+            />
+            <Text style={{ fontSize: 12, color: C.muted }}>
+              A new password overwrites the stored one. Values are never read back.
+            </Text>
+          </Field>
+          <If when={!!probeId()}>
+            <View
+              class="flex-row flex-wrap items-center justify-between gap-3 rounded-xl"
+              style={{ backgroundColor: C.canvas, borderColor: C.border, borderWidth: 1, borderRadius: 12, padding: 12 }}
+            >
+              <View class="flex-row flex-wrap items-center gap-2">
+                <If when={!!lastChecks()[probeId()]}>
+                  <CheckChips summary={lastChecks()[probeId()]} />
+                </If>
+                <If when={testingRemote() === probeId()}>
+                  <View class="flex-row items-center gap-2">
+                    <Spinner />
+                    <Text class={mono} style={{ fontSize: 11, color: C.muted }}>testing…</Text>
+                  </View>
+                </If>
+              </View>
+              <ButtonOutline
+                label="Test connection"
+                disabled={testingRemote() === probeId()}
+                onPress={() => testRemote(probeId())}
               />
-            </Field>
+            </View>
           </If>
           <If when={attempted() && invalid()}>
-            <Text class="text-xs text-destructive">Name and host are required.</Text>
+            <Text style={{ fontSize: 12, color: C.danger }}>Name and host are required.</Text>
           </If>
         </View>
       </Scroll>
-      <View class="flex-row justify-end gap-2">
-        <Button onPress={close} class="rounded-lg border border-border px-4 py-2.5 active:bg-muted">
-          <Text class="text-sm text-foreground">Cancel</Text>
-        </Button>
-        <Button onPress={save} disabled={saving()} class="rounded-lg bg-primary px-4 py-2.5 active:bg-primary/90">
-          <Text class="text-sm font-medium text-primary-foreground">{saving() ? "Saving…" : "Save"}</Text>
-        </Button>
+      <View
+        class="flex-row flex-wrap items-center justify-between gap-3"
+        style={{ borderTopWidth: 1, borderTopColor: C.border, paddingTop: 12 }}
+      >
+        <Text style={{ fontSize: 12, color: C.muted }}>Stored in age-encrypted vault</Text>
+        <View class="flex-row items-center gap-2">
+          <ButtonOutline label="Cancel" onPress={close} />
+          <ButtonPrimary label={saving() ? "Saving…" : "Save changes"} disabled={saving()} onPress={save} />
+        </View>
       </View>
     </Dialog>
   );
@@ -1724,126 +2553,181 @@ function RemoteDialog() {
 
 function Remotes() {
   return (
-    <View class="flex-1">
-      <Scroll class="flex-1">
-        <View class="gap-3 p-4">
-          <View class="flex-row flex-wrap items-center justify-between gap-3">
-            <Text class="text-base font-semibold text-foreground">Remotes</Text>
-            <Button onPress={() => addRemoteOpen.set(true)} class="rounded-lg border border-border bg-card px-3 py-2 active:bg-muted">
-              <Text class="text-sm text-foreground">Add remote</Text>
-            </Button>
-          </View>
-          <Each of={remotes()} key={(r) => r.id}>
-            {(r) => <RemoteRow remote={r} />}
-          </Each>
-          <If when={remotes().length === 0}>
-            <Text class="py-6 text-center text-sm text-muted-foreground">No remotes yet — add one to back up over SSH.</Text>
-          </If>
-        </View>
-      </Scroll>
+    <Page
+      title="Remotes"
+      controls={<ButtonPrimary label="Add remote" onPress={() => addRemoteOpen.set(true)} />}
+    >
+      <If when={remotes().length === 0}>
+        <Text style={{ paddingVertical: 24, textAlign: "center", fontSize: 13, color: C.muted }}>
+          No remotes yet — add one to back up over SSH.
+        </Text>
+      </If>
+      <Each of={remotes()} key={(r) => r.id}>
+        {(r) => <RemoteCard remote={r} />}
+      </Each>
       <If when={addRemoteOpen()}>
         <RemoteDialog />
       </If>
-    </View>
+    </Page>
   );
 }
 
 // ---------------------------------------------------------------------------
-// History
+// Screen 5 — History
 // ---------------------------------------------------------------------------
 
-// src → dst for a history row's job (joined against the jobs list).
-// True when a history row's job no longer exists in the config.
-const jobDeleted = (jobName: string): boolean => {
-  if (!jobName) return false;
-  return !jobs().some((x) => x.name === jobName);
-};
-
-const shapeOf = (jobName: string): string => {
-  const j = jobs().find((x) => x.name === jobName);
-  if (!j) return "";
-  const dst = j.dest.type === "ssh" ? `${j.dest.remote}:${j.dest.path}` : j.dest.path;
-  return `${sourceLabel(j, remotes())} → ${dst}`;
-};
-
 function HistoryRow(props: { run: () => Run }) {
+  const r = props.run;
+  const deleted = jobDeleted(r().jobName);
+  const shape = shapeOf(r().jobName);
+  const dim = deleted ? C.eyebrow : C.muted;
   return (
-    <View class="gap-1 border-b border-border py-2.5">
-      <View class="flex-row flex-wrap items-center gap-2">
-        <StatusDot status={props.run().status === "running" ? "running" : props.run().status === "failed" ? "failed" : "ok"} />
-        <Text class="shrink-0 text-xs text-muted-foreground font-mono tabular-nums">{props.run().when}</Text>
-        <Text class="text-sm font-medium text-foreground">{props.run().jobName}</Text>
-        <If when={jobDeleted(props.run().jobName)}>
-          <Text class="text-[11px] text-muted-foreground/60">(job deleted)</Text>
-        </If>
-        <EngineBadge engine={props.run().engine} />
-        <If when={props.run().status === "running"}>
-          <Text class="text-[11px] text-amber-600 dark:text-amber-400 font-mono">running…</Text>
-        </If>
+    <View
+      class="flex-row items-center"
+      style={{ paddingHorizontal: 20, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: C.border }}
+    >
+      <View style={{ width: 110, paddingRight: 8 }}>
+        <StatusPill status={r().status === "running" ? "running" : r().status === "failed" ? "failed" : "ok"} />
       </View>
-      <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
-        <If when={!!shapeOf(props.run().jobName)}>
-          <Text class="text-xs text-muted-foreground font-mono" style={{ numberOfLines: 1 }}>
-            {shapeOf(props.run().jobName)}
-          </Text>
-        </If>
-        <Text class="text-xs text-muted-foreground font-mono tabular-nums">{`${props.run().size} · ${props.run().duration}`}</Text>
-        <If when={!!props.run().snapshot}>
-          <Text class="text-[11px] text-muted-foreground font-mono">{`snap ${props.run().snapshot}`}</Text>
-        </If>
-      </View>
-      <If when={!!props.run().error}>
-        <Text class="text-xs text-destructive font-mono" style={{ numberOfLines: 1 }}>
-          {props.run().error}
+      <View class="flex-row flex-wrap items-center gap-1.5" style={{ width: 170, minWidth: 0, paddingRight: 8 }}>
+        <Text style={{ fontSize: 13, fontWeight: 600, color: deleted ? C.eyebrow : C.text, numberOfLines: 1 }}>
+          {deleted ? "(job deleted)" : r().jobName}
         </Text>
-      </If>
+        <If when={deleted}>
+          <Chip text="job deleted" />
+        </If>
+      </View>
+      <View style={{ width: 140, paddingRight: 8 }}>
+        <Cell text={humanWhen(r().ts)} color={dim} />
+      </View>
+      <View style={{ flex: 1, minWidth: 0, paddingRight: 8 }}>
+        <Cell text={shape || "—"} color={dim} />
+      </View>
+      <View style={{ width: 90, paddingRight: 8 }}>
+        <Cell text={r().size} color={deleted ? C.eyebrow : C.text} align="right" />
+      </View>
+      <View style={{ width: 90, paddingRight: 8 }}>
+        <Cell text={r().duration} color={dim} align="right" />
+      </View>
+      <View class="flex-row flex-wrap items-center gap-2" style={{ width: 150, minWidth: 0 }}>
+        <Chip text={r().trigger === "schedule" ? "schedule" : "manual"} mono color={deleted ? C.eyebrow : C.text} />
+        <If when={!!r().error}>
+          <Text class={mono} style={{ fontSize: 11, color: C.danger, numberOfLines: 1 }}>{r().error}</Text>
+        </If>
+      </View>
+    </View>
+  );
+}
+
+function SummaryTile(props: { label: string; value: string; color?: string; glyph?: string }) {
+  return (
+    <View
+      class="flex-1 flex-row items-center justify-between rounded-xl"
+      style={{ ...cardStyle, paddingHorizontal: 20, paddingVertical: 12, minWidth: 170 }}
+    >
+      <View class="flex-row items-center gap-1.5">
+        <If when={!!props.glyph}>
+          <Text style={{ fontSize: 13, color: props.color ?? C.muted }}>{props.glyph}</Text>
+        </If>
+        <Text style={{ fontSize: 12, color: C.muted }}>{props.label}</Text>
+      </View>
+      <Text style={{ fontSize: 14, fontWeight: 600, color: props.color ?? C.text }}>{props.value}</Text>
     </View>
   );
 }
 
 function History() {
   return (
-    <Scroll class="flex-1">
-      <View class="gap-3 p-4">
-        <Text class="text-base font-semibold text-foreground">History</Text>
-        <View class="flex-row flex-wrap items-center gap-2">
+    <Page
+      title="History"
+      controls={
+        <>
+          <SearchBox value={historySearch()} onChange={historySearch.set} placeholder="Search runs, jobs, paths..." label="Search runs" />
           <Pick
-            items={historyItems()}
-            value={historyJob()}
-            onChange={historyJob.set}
-            label={historyJob() === "all" ? "All jobs" : (jobs().find((j) => j.id === historyJob())?.name ?? "All jobs")}
+            items={RUN_STATUS_ITEMS}
+            value={historyStatus()}
+            onChange={(v) => {
+              historyStatus.set(v);
+              historyPage.set(0);
+            }}
+            label={RUN_STATUS_ITEMS.find((i) => i.value === historyStatus())?.title ?? "All results"}
           />
-          <Each of={RUN_STATUSES} key={(s) => s.key}>
-            {(s) => (
-              <FilterChip
-                label={s().label}
-                mono={s().mono}
-                selected={historyStatus() === s().key}
-                onSelect={() => historyStatus.set(s().key)}
-              />
-            )}
-          </Each>
-        </View>
-        <Each of={filteredRuns()} key={(r) => r.id}>
+          <Pick
+            items={HISTORY_RANGES}
+            value={historyRange()}
+            onChange={(v) => {
+              historyRange.set(v);
+              historyPage.set(0);
+            }}
+            label={HISTORY_RANGES.find((i) => i.value === historyRange())?.title ?? "Last 7 days"}
+          />
+          <ButtonOutline label="Export JSON" onPress={exportHistory} />
+        </>
+      }
+    >
+      <View
+        class="flex-row items-center gap-2 rounded-xl"
+        style={{ ...cardStyle, paddingHorizontal: 12, paddingVertical: 8 }}
+      >
+        <Text style={{ fontSize: 12, color: C.eyebrow }}>ⓘ</Text>
+        <Text style={{ fontSize: 12, color: C.muted }}>
+          Runs are recorded by the daemon every 30s. Skipped schedules leave no history entry.
+        </Text>
+      </View>
+
+      <View class="flex-row flex-wrap gap-4">
+        <SummaryTile label="Total" value={`${runSummary().total} runs`} />
+        <SummaryTile label="Healthy" value={`${runSummary().ok} ok`} color={C.healthy} glyph="✓" />
+        <SummaryTile label="Errors" value={`${runSummary().failed} failed`} color={C.danger} glyph="✕" />
+        <SummaryTile label="Volume" value={`${runSummary().volume} protected`} />
+      </View>
+
+      <SectionCard>
+        <TableHeader
+          cols={[
+            { label: "Status", width: 110 },
+            { label: "Job", width: 170 },
+            { label: "When", width: 140 },
+            { label: "Source → destination", flex: 1, minWidth: 0 },
+            { label: "Size", width: 90, align: "right" },
+            { label: "Duration", width: 90, align: "right" },
+            { label: "Trigger", width: 150 },
+          ]}
+        />
+        <If when={pagedRuns().length === 0}>
+          <Text style={{ padding: 20, fontSize: 13, color: C.muted }}>No runs match these filters.</Text>
+        </If>
+        <Each of={pagedRuns()} key={(r) => r.id}>
           {(r) => <HistoryRow run={r} />}
         </Each>
-        <If when={filteredRuns().length === 0}>
-          <Text class="py-6 text-center text-sm text-muted-foreground">No runs match these filters.</Text>
-        </If>
-      </View>
-    </Scroll>
+        <View
+          class="flex-row items-center justify-between"
+          style={{ paddingHorizontal: 20, paddingVertical: 12, borderTopWidth: 1, borderTopColor: C.border }}
+        >
+          <Text style={{ fontSize: 12, color: C.muted }}>
+            {`Showing ${filteredRuns().length === 0 ? 0 : histPageNow() * PAGE_SIZE + 1}–${Math.min((histPageNow() + 1) * PAGE_SIZE, filteredRuns().length)} of ${filteredRuns().length} runs`}
+          </Text>
+          <View class="flex-row items-center gap-2">
+            <ButtonOutline
+              label="Previous"
+              disabled={histPageNow() === 0}
+              onPress={() => historyPage.set(Math.max(0, histPageNow() - 1))}
+            />
+            <ButtonOutline
+              label="Next"
+              disabled={histPageNow() >= histPages() - 1}
+              onPress={() => historyPage.set(Math.min(histPages() - 1, histPageNow() + 1))}
+            />
+          </View>
+        </View>
+      </SectionCard>
+    </Page>
   );
 }
 
 // ---------------------------------------------------------------------------
 // App shell
 // ---------------------------------------------------------------------------
-
-const tabItem = (value: string, label: string) => (
-  <Tab selected={activeTab() === value} onPress={() => activeTab.set(value)} class="group rounded-lg px-3 py-1.5">
-    <Text class="text-sm text-muted-foreground group-selected:text-foreground">{label}</Text>
-  </Tab>
-);
 
 function App() {
   effect(() => {
@@ -1854,37 +2738,33 @@ function App() {
     void refreshAll();
   });
   return (
-    <View class="flex-1 bg-background">
-      <View class="flex-row flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-border px-4 pb-3 pt-4">
-        <Text class="text-lg font-semibold text-foreground">Haul</Text>
-        <Text class="text-xs text-muted-foreground">restic + rsync backup schedules · homelab</Text>
-      </View>
-      <View class="border-b border-border px-4 py-2">
-        <Tabs
-          class="flex-row self-start gap-1 rounded-xl bg-muted p-1"
-          indicatorClass="inset-y-1 rounded-lg bg-background shadow-sm"
-          accessibilityLabel="Sections"
-        >
-          {tabItem("dashboard", "Dashboard")}
-          {tabItem("jobs", "Jobs")}
-          {tabItem("remotes", "Remotes")}
-          {tabItem("history", "History")}
-        </Tabs>
-      </View>
-      <View class="flex-1">
+    <View class="flex-1 flex-row" style={{ backgroundColor: C.canvas }}>
+      <Sidebar />
+      <View class="flex-1" style={{ minWidth: 0 }}>
         <If when={!!loadError()}>
-          <View class="m-4 gap-2 rounded-xl border border-destructive/40 bg-destructive/10 p-4">
-            <Text class="text-sm font-medium text-destructive">Failed to read from the haul CLI</Text>
-            <Text class="text-xs text-destructive font-mono" style={{ numberOfLines: 4 }}>
+          <View
+            style={{
+              margin: 16,
+              gap: 8,
+              backgroundColor: "#b91c1c14",
+              borderColor: "#b91c1c66",
+              borderWidth: 1,
+              borderRadius: 12,
+              padding: 16,
+            }}
+          >
+            <Text style={{ fontSize: 13, fontWeight: 500, color: C.danger }}>Failed to read from the haul CLI</Text>
+            <Text class={mono} style={{ fontSize: 12, color: C.danger, numberOfLines: 4 }}>
               {loadError()}
             </Text>
             <Button
               onPress={() => {
                 void refreshAll();
               }}
-              class="self-start rounded-lg border border-destructive px-3 py-2 active:bg-destructive/10"
+              class="self-start rounded-[10px]"
+              style={{ borderColor: C.danger, borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8 }}
             >
-              <Text class="text-sm font-medium text-destructive">Retry</Text>
+              <Text style={{ fontSize: 13, fontWeight: 500, color: C.danger }}>Retry</Text>
             </Button>
           </View>
         </If>
@@ -1892,7 +2772,7 @@ function App() {
           when={loaded()}
           else={
             <View class="flex-1 items-center justify-center">
-              <Text class="text-sm text-muted-foreground">loading…</Text>
+              <Text style={{ fontSize: 13, color: C.muted }}>loading…</Text>
             </View>
           }
         >
@@ -1912,4 +2792,8 @@ function App() {
   );
 }
 
-mount(App);
+mount(() => (
+  <Window id="main" defaultSize={{ width: 1280, height: 800 }} defaultPosition="center">
+    {() => <App />}
+  </Window>
+));
